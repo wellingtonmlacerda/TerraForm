@@ -16,6 +16,9 @@ struct AppOptions;
 //
 // Sem --data-dir usa uma pasta propria dentro de --out: nunca le nem grava os dados do jogador.
 
+// Com --bench nada e' fotografado: as mesmas cenas rodam com o relogio de verdade, a camera em movimento e a
+// resolucao dinamica do jogo, e o bench.json diz quantos quadros por segundo sairam e onde o tempo foi.
+
 // Codigo de saida do processo: 0 = todas as cenas sairam, 1 = alguma falhou, 2 = cena inexistente.
 int run_verify_mode(const AppOptions& options);
 

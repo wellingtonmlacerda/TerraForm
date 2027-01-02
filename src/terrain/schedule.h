@@ -42,9 +42,10 @@ private:
         uint32_t detail = 0;        // versão que está na malha de perto; 0 = não há
         bool building = false;
     };
-    bool stale(const Block& block, bool wants_detail) const {
-        return block.base < block.version || (wants_detail && block.detail < block.version);
-    }
+    // Chama `visit` com cada bloco desatualizado ou em montagem. São milhares, a cada quadro: só se mede a distância de
+    // quem tem a malha de perto atrasada.
+    template <class Visit> void each_pending(Vec2 eye, float detail_radius, const Visit& visit) const;
+
     std::vector<Block> m_blocks;
     int m_columns = 0, m_rows = 0;
 };

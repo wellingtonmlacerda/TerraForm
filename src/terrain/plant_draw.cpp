@@ -108,7 +108,7 @@ void PlantDraw::load() {
     m_shadow.load("plant_shadow.vs", "shadow.fs");
     m_shadow_cutout.load("plant_shadow.vs", "plant_shadow.fs");
     m_texture = load_leaves();
-    for (List& list : m_lists) glGenBuffers(1, &list.buffer);
+    for (List& list : m_view.lists) glGenBuffers(1, &list.buffer);
     m_ready = m_solid.ready() && m_cutout.ready() && m_shadow.ready() && m_shadow_cutout.ready() && m_texture;
     if (!m_texture) log_line("plantas: falta assets/textures/plants/leaves.png");
     for (int i = 0; i < kPlantCount; ++i) {
@@ -132,7 +132,7 @@ void PlantDraw::unload() {
     for (Program* program : {&m_solid, &m_cutout, &m_shadow, &m_shadow_cutout}) program->unload();
     glDeleteTextures(1, &m_texture);
     m_texture = 0;
-    for (List& list : m_lists) {
+    for (List& list : m_view.lists) {
         glDeleteBuffers(1, &list.buffer);
         list = {};
     }
@@ -328,8 +328,8 @@ void PlantDraw::draw(gfx::Pass pass, const Scene& scene) {
     if (!m_ready || pass == gfx::Pass::Transparent) return;
     const bool shadow = pass == gfx::Pass::Shadow;
     // As cascatas vêm em ordem, antes da câmera. Se um dia não vierem, a lista só é refeita à toa.
-    List& list = m_lists[shadow ? (size_t)(1 + m_cascade) : 0];
-    m_cascade = shadow ? (m_cascade + 1)%gfx::kCascades : 0;
+    List& list = m_view.lists[shadow ? (size_t)(1 + m_view.cascade) : 0];
+    m_view.cascade = shadow ? (m_view.cascade + 1)%gfx::kCascades : 0;
     int grown = -1;
     if (scene.growth->any()) {
         // Sem manchas, o que ainda não brotou no planeta não brotou em lugar nenhum.

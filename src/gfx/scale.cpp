@@ -38,4 +38,20 @@ bool DynamicScale::add(float gpu_ms, float budget_ms, float max_scale) {
     return true;
 }
 
+void GpuShare::add(float gpu_ms, float cpu_ms, float frame_ms, float budget_ms) {
+    if (frame_ms > 100.0f) return;      // carregando, ou a janela ficou parada
+    m_gpu += gpu_ms;
+    m_cpu += cpu_ms;
+    m_frame += frame_ms;
+    if (++m_count < kWindow) return;
+    const float share = m_gpu/m_frame, wanted_ms = budget_ms/kExpected;
+    const bool late = m_frame/(float)kWindow > 1.1f*wanted_ms;
+    // Quem atrasa é o processador: baixar a resolução só pioraria a imagem.
+    const bool waiting_cpu = m_cpu > 0.8f*m_frame;
+    // Em dia, a placa pode estar só esperando o monitor: aí a medida vale como mínimo, nunca como máximo.
+    if ((late && !waiting_cpu) || share > m_share) m_share = std::clamp(share, kLeast, kExpected);
+    m_gpu = m_cpu = m_frame = 0.0f;
+    m_count = 0;
+}
+
 }  // namespace gfx

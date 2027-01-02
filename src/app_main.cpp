@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
         list_verify_scenes();
         return 0;
     }
-    if (options.verify) {
+    if (options.verify || options.bench) {
         attach_parent_console();
         silence_crash_dialogs();
         return run_verify_mode(options);

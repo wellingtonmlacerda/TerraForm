@@ -5,8 +5,12 @@
 #include "raymath.h"
 #include "user_paths.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <memory>
+#include <numeric>
+#include <tuple>
 
 namespace gfx {
 namespace {
@@ -134,6 +138,63 @@ void load_programs() {
 
 }  // namespace
 
+int closed_parts_first(const std::vector<ModelVertex>& vertices, std::vector<uint32_t>& indices) {
+    // O mesmo ponto vem repetido, um vértice por normal e cor. Com ossos diferentes não é o mesmo: a emenda abre ao mexer.
+    auto key = [&](uint32_t i) {
+        const ModelVertex& v = vertices[i];
+        uint32_t bones = 0, weights = 0;
+        std::memcpy(&bones, v.bones, 4);
+        std::memcpy(&weights, v.weights, 4);
+        return std::tuple(v.position.x, v.position.y, v.position.z, bones, weights);
+    };
+    std::vector<uint32_t> order(vertices.size()), point(vertices.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return key(a) < key(b); });
+    for (size_t i = 0; i < order.size(); ++i) point[order[i]] = i && key(order[i]) == key(order[i - 1]) ? point[order[i - 1]] : order[i];
+
+    std::vector<uint32_t> parent(vertices.size());
+    std::iota(parent.begin(), parent.end(), 0u);
+    auto part = [&](uint32_t i) {
+        for (i = point[i]; parent[i] != i; i = parent[i]) parent[i] = parent[parent[i]];
+        return i;
+    };
+    struct Edge { uint32_t low, high; int way; };
+    std::vector<Edge> edges;
+    for (size_t t = 0; t < indices.size(); t += 3) {
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t a = point[indices[t + k]], b = point[indices[t + (k + 1)%3]];
+            if (a != b) edges.push_back({std::min(a, b), std::max(a, b), a < b ? 1 : -1});
+            parent[part(a)] = part(b);
+        }
+    }
+
+    // Fechada: cada aresta é percorrida tantas vezes num sentido quanto no outro, e o volume é positivo (de fora para fora).
+    std::vector<char> open(vertices.size(), 0);
+    std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) { return std::tie(a.low, a.high) < std::tie(b.low, b.high); });
+    for (size_t i = 0; i < edges.size();) {
+        size_t next = i;
+        int balance = 0;
+        for (; next < edges.size() && edges[next].low == edges[i].low && edges[next].high == edges[i].high; ++next) balance += edges[next].way;
+        if (balance) open[part(edges[i].low)] = 1;
+        i = next;
+    }
+    std::vector<double> volume(vertices.size(), 0.0);
+    for (size_t t = 0; t < indices.size(); t += 3) {
+        const Vector3 a = vertices[indices[t]].position, b = vertices[indices[t + 1]].position, c = vertices[indices[t + 2]].position;
+        volume[part(indices[t])] += Vector3DotProduct(a, Vector3CrossProduct(b, c));
+    }
+
+    std::vector<uint32_t> closed, loose;
+    for (size_t t = 0; t < indices.size(); t += 3) {
+        const uint32_t root = part(indices[t]);
+        std::vector<uint32_t>& side = open[root] || volume[root] <= 0.0 ? loose : closed;
+        side.insert(side.end(), indices.begin() + (std::ptrdiff_t)t, indices.begin() + (std::ptrdiff_t)t + 3);
+    }
+    indices = closed;
+    indices.insert(indices.end(), loose.begin(), loose.end());
+    return (int)closed.size();
+}
+
 bool read_model(const std::string& path, ModelData& out, std::string& error) {
     cgltf_options options{};
     Document document;
@@ -166,9 +227,10 @@ bool Model::load(const char* name) {
         return false;
     }
     m_skeleton = std::move(data.skeleton);
-    for (const ModelData::Level& source : data.levels) {
+    for (ModelData::Level& source : data.levels) {
         Level level;
         level.index_count = (int)source.indices.size();
+        level.closed = closed_parts_first(source.vertices, source.indices);
         glGenVertexArrays(1, &level.vertex_array);
         glGenBuffers(2, level.buffers);
         glBindVertexArray(level.vertex_array);
@@ -232,7 +294,15 @@ void Model::draw(Pass pass, Vector3 origin, const anim::Joint* bones, const Mode
     if (program.look >= 0) glUniform4f(program.look, look.dust, look.frost, look.scorch, look.glow);
     const Level& mesh = m_levels[(size_t)std::clamp(level, 0, levels() - 1)];
     glBindVertexArray(mesh.vertex_array);
-    glDrawElements(GL_TRIANGLES, mesh.index_count, GL_UNSIGNED_INT, nullptr);
+    // Na sombra entra tudo: ali a face de trás tapa a luz que escaparia pelas emendas.
+    const int closed = pass == Pass::Opaque ? mesh.closed : 0;
+    if (closed > 0) {
+        rlEnableBackfaceCulling();
+        glDrawElements(GL_TRIANGLES, closed, GL_UNSIGNED_INT, nullptr);
+        rlDisableBackfaceCulling();
+    }
+    if (closed < mesh.index_count)
+        glDrawElements(GL_TRIANGLES, mesh.index_count - closed, GL_UNSIGNED_INT, (const void*)((size_t)closed*sizeof(uint32_t)));
     glBindVertexArray(0);
     glUseProgram(0);
 }

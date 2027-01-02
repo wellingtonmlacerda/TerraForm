@@ -35,6 +35,7 @@ private:
     void draw_stones(bool shadow, Vector3 eye, float reach);
 
     std::vector<Block> m_blocks;
+    std::vector<const Block*> m_used;       // os poucos que têm pedra, entre milhares; vazia = refazer
     Model m_models[kModels]{};
     Program m_rock, m_rock_shadow, m_stone, m_stone_shadow;
     unsigned m_instances = 0;

@@ -28,14 +28,19 @@ void main()
     vec3 n = unit(gl_FrontFacing ? fragNormal : -fragNormal, v), bindNormal = unit(fragBindNormal, n);
 
     // Poeira nova sobe das botas; o que já vem no modelo continua onde está.
-    float splash = value_noise(fragBind*13.0)*0.35;
-    float dust = uLook.x*(1.0 - smoothstep(0.10, 0.95, fragBind.y + splash - 0.2));
+    float dust = 0.0;
+    if (uLook.x > 0.0 && fragBind.y < 1.15)
+        dust = uLook.x*(1.0 - smoothstep(0.10, 0.95, fragBind.y + value_noise(fragBind*13.0)*0.35 - 0.2));
     Surface s = character_surface(fragMaterial, to_linear(fragColor.rgb), fragColor.a, min(fragWear + dust, 1.0),
                                   pixel_step(fragOffset, fragBind, bindNormal), n, fragBind, bindNormal);
 
-    float grain = value_noise(fragBind*27.0)*0.6 + value_noise(fragBind*140.0)*0.4;
-    float rime = uLook.y*smoothstep(0.55, 1.0, grain*0.7 + 0.5*max(s.normal.y, 0.0) + 0.35*uLook.y);
-    float soot = uLook.z*smoothstep(0.42, 0.75, value_noise(fragBind*6.5)*0.75 + grain*0.25);
+    float rime = 0.0, soot = 0.0;
+    if (uLook.y + uLook.z > 0.0)
+    {
+        float grain = value_noise(fragBind*27.0)*0.6 + value_noise(fragBind*140.0)*0.4;
+        rime = uLook.y*smoothstep(0.55, 1.0, grain*0.7 + 0.5*max(s.normal.y, 0.0) + 0.35*uLook.y);
+        soot = uLook.z*smoothstep(0.42, 0.75, value_noise(fragBind*6.5)*0.75 + grain*0.25);
+    }
     if (fragMaterial == MAT_EMISSIVE) rime = soot = 0.0;
     s.albedo = mix(s.albedo*(1.0 - 0.85*soot), vec3(0.72, 0.80, 0.88), rime);
     s.roughness = mix(s.roughness, 0.8, max(rime, soot));

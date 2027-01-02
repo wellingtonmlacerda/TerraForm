@@ -857,12 +857,14 @@ static void raise_landing_dust(const Player& p, const PhysicsConfig& cfg, float 
     g_physics.landing_dust_intensity = std::clamp((speed - cfg.fall_damage_min_speed) / (cfg.terminal_velocity - cfg.fall_damage_min_speed), kFaintest, 1.0f);
 }
 
-static void apply_single_physics_step(const PlayerPhysicsInput& input, float fixed_dt) {
-    if (!g_world) return;
-    Player& p = g_player;
-    const World& world = *g_world;
-    const PhysicsConfig& cfg = g_physics_cfg;
+// Onde o jogador esta' apoiado neste passo, antes de mover.
+struct Footing {
+    GroundContact ground;
+    WaterHere water;
+    bool in_water, climbing, sliding;
+};
 
+static void begin_step(Player& p, const World& world, const PhysicsConfig& cfg) {
     p.w = cfg.collider_width;
     p.h = cfg.collider_depth;
 
@@ -875,8 +877,9 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
 
     const float buried = soil_at(world, p.pos) - p.pos_y;
     if (buried > 0.0f) lift_player(p, cfg, buried);
+}
 
-    const Vec2 move_dir = input.has_move ? vec2_normalize(input.move) : Vec2{0.0f, 0.0f};
+static Footing find_footing(Player& p, const World& world, const PhysicsConfig& cfg, const PlayerPhysicsInput& input, Vec2 move_dir) {
     const GroundContact ground = probe_ground(world, cfg, p, p.pos_y + kStepOver);
     // A um palmo do chao mas depressa, ele ainda nao pousou: o baque, com dano e tremor, e' de fall_and_land().
     constexpr float kSoftLanding = 6.0f;
@@ -888,7 +891,6 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
     update_bank_climb(p, world, cfg, input, move_dir);
     if (g_physics.bank_climbing) g_physics.in_water = false;
     const bool in_water = g_physics.in_water;
-    const bool wading = !in_water && water.present && p.pos_y < water.level;
     p.on_ground = !in_water && !g_physics.bank_climbing && touches_ground();
     p.ground_height = water.present ? std::max(ground.height, water.level) : ground.height;
     g_physics.ground_normal = ground.normal;
@@ -903,9 +905,14 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
                           reaches_ledge(world, cfg, p.pos, vec2_scale(ground.downhill, -1.0f), g_physics.climb_base_y, true);
     const bool sliding = p.on_ground && ground.steep && !climbing;
     g_physics.sliding = sliding;
+    return {ground, water, in_water, climbing, sliding};
+}
 
-    // O tipo do solo so' vale para quem toca nele, e a agua segura mais quanto mais funda: entrar numa
-    // poca nao trava o passo, e voar sobre o mar nao fica lento.
+// O tipo do solo so' vale para quem toca nele, e a agua segura mais quanto mais funda: entrar numa
+// poca nao trava o passo, e voar sobre o mar nao fica lento.
+static TerrainPhysicsProfile terrain_under(const Player& p, const PhysicsConfig& cfg, const Footing& footing) {
+    const auto& [ground, water, in_water, climbing, sliding] = footing;
+    const bool wading = !in_water && water.present && p.pos_y < water.level;
     TerrainPhysicsType terrain_type = in_water ? TerrainPhysicsType::Water : terrain_type_from_block(ground.surface);
     if (terrain_type == TerrainPhysicsType::Water && !in_water) terrain_type = TerrainPhysicsType::Normal;
     TerrainPhysicsProfile terrain = terrain_profile_for(terrain_type, cfg);
@@ -916,9 +923,76 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
     }
     g_physics.terrain = terrain_type;
     g_physics.terrain_name = terrain.label;
+    return terrain;
+}
 
+static void swim(Player& p, const PhysicsConfig& cfg, const PlayerPhysicsInput& input, const WaterHere& water, float fixed_dt) {
+    g_physics.jump_buffer_timer = 0.0f;
+    g_physics.coyote_timer = 0.0f;
+
+    // Longe da margem so' a mochila tira o jogador da agua: segurar o pulo gasta combustivel e libera o
+    // teto da superficie. Parado, o tanque recarrega a metade da taxa de terra firme, senao entrar num
+    // lago grande de tanque vazio seria armadilha.
+    if (input.jump_held && !input.descend_held && p.jetpack_fuel > 0.0f) {
+        p.jetpack_fuel = std::max(0.0f, p.jetpack_fuel - cfg.jetpack_fuel_consume * fixed_dt);
+        g_physics.water_exit_thrust = true;
+    } else if (!input.jump_held) {
+        p.jetpack_fuel = std::min(100.0f, p.jetpack_fuel + cfg.jetpack_fuel_regen * 0.5f * fixed_dt);
+    }
+
+    flight_settle(g_physics.flight, g_physics.water_exit_thrust, fixed_dt);
+
+    float swim_speed = cfg.jump_velocity * 0.7f;
+    float swim_accel = cfg.swim_acceleration;
+    const float below_surface = water.level - p.pos_y;
+    if (input.jump_held && !input.descend_held) {
+        p.vel_y = approach(p.vel_y, swim_speed, swim_accel * fixed_dt);
+    } else if (input.descend_held && !input.jump_held) {
+        p.vel_y = approach(p.vel_y, -swim_speed, swim_accel * fixed_dt);
+    } else if (below_surface < kSwimDepth) {
+        // Perto da superficie o corpo volta a boiar; fundo, fica onde parou.
+        p.vel_y = approach(p.vel_y, std::min(2.0f, below_surface * 8.0f), swim_accel * fixed_dt);
+    } else {
+        p.vel_y = approach(p.vel_y, 0.0f, swim_accel * 0.5f * fixed_dt);
+    }
+}
+
+// Pulo, voo e queda de quem nao esta' nadando nem escalando.
+static void jump_and_fly(Player& p, const PhysicsConfig& cfg, const PlayerPhysicsInput& input, const Footing& footing, float fixed_dt) {
+    Flight& flight = g_physics.flight;
+    const bool sliding = footing.sliding;
+    if (input.jump_pressed) g_physics.jump_buffer_timer = cfg.jump_buffer;
+    else g_physics.jump_buffer_timer = std::max(0.0f, g_physics.jump_buffer_timer - fixed_dt);
+
+    bool consume_jump = (g_physics.jump_buffer_timer > 0.0f) && (g_physics.coyote_timer > 0.0f);
+    if (consume_jump) {
+        p.vel_y = cfg.jump_velocity;
+        p.on_ground = false;
+        g_physics.jump_buffer_timer = 0.0f;
+        g_physics.coyote_timer = 0.0f;
+    }
+
+    if (input.jump_released && p.vel_y > 0.0f && !flight.airborne) {
+        p.vel_y -= cfg.gravity * (cfg.jump_cancel_multiplier - 1.0f) * fixed_dt;
+    }
+
+    const float height = p.pos_y - p.ground_height;     // sobre a agua, conta a superficie
+    if (p.on_ground && !sliding) flight_settle(flight, false, fixed_dt);
+    flight_climb(flight, p, cfg, input, !p.on_ground || sliding, height, fixed_dt);
+    if (p.on_ground && !flight.burning && !(sliding && input.jump_held))   // senao o tanque vazio pairaria no paredao
+        p.jetpack_fuel = std::min(100.0f, p.jetpack_fuel + cfg.jetpack_fuel_regen * fixed_dt);
+
+    constexpr float kDustHeight = 2.5f;
+    if (flight.dust_due && height <= kDustHeight) {
+        flight.dust_due = false;
+        if (!footing.water.present) raise_landing_dust(p, cfg, footing.ground.height, flight.fell_at);
+    }
+}
+
+// Velocidade vertical e jato: escalando um barranco, nadando ou no ar e no chao.
+static void move_vertical(Player& p, const PhysicsConfig& cfg, const PlayerPhysicsInput& input, const Footing& footing, float fixed_dt) {
     // De um solo que escorrega nao se pula: pulando sem parar, subiria qualquer paredao.
-    if (p.on_ground && !sliding) g_physics.coyote_timer = cfg.coyote_time;
+    if (p.on_ground && !footing.sliding) g_physics.coyote_timer = cfg.coyote_time;
     else g_physics.coyote_timer = std::max(0.0f, g_physics.coyote_timer - fixed_dt);
 
     g_physics.water_exit_thrust = false;
@@ -928,71 +1002,22 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
         g_physics.coyote_timer = 0.0f;
         flight_settle(flight, false, fixed_dt);
         p.vel_y = cfg.jump_velocity * 0.5f;
-    } else if (in_water) {
-        g_physics.jump_buffer_timer = 0.0f;
-        g_physics.coyote_timer = 0.0f;
-
-        // SAIDA DA AGUA COM PROPULSOR. Longe da margem so' a mochila tira o jogador da agua ("buguei
-        // dentro da agua, nao consigo sair", relato): segurar o pulo gasta combustivel e libera o teto
-        // da superficie. Nao e' voo infinito, porque o tanque acaba.
-        if (input.jump_held && !input.descend_held && p.jetpack_fuel > 0.0f) {
-            p.jetpack_fuel = std::max(0.0f, p.jetpack_fuel - cfg.jetpack_fuel_consume * fixed_dt);
-            g_physics.water_exit_thrust = true;
-        } else if (!input.jump_held) {
-            // RECARGA DENTRO DA AGUA, a metade da taxa de terra firme. Sem ela, gastar o tanque para
-            // entrar num lago grande era uma armadilha sem volta ("a mochila nao ta se recuperando",
-            // relato do jogador).
-            p.jetpack_fuel = std::min(100.0f, p.jetpack_fuel + cfg.jetpack_fuel_regen * 0.5f * fixed_dt);
-        }
-
-        flight_settle(flight, g_physics.water_exit_thrust, fixed_dt);
-
-        float swim_speed = cfg.jump_velocity * 0.7f;
-        float swim_accel = cfg.swim_acceleration;
-        const float below_surface = water.level - p.pos_y;
-        if (input.jump_held && !input.descend_held) {
-            p.vel_y = approach(p.vel_y, swim_speed, swim_accel * fixed_dt);
-        } else if (input.descend_held && !input.jump_held) {
-            p.vel_y = approach(p.vel_y, -swim_speed, swim_accel * fixed_dt);
-        } else if (below_surface < kSwimDepth) {
-            // Perto da superficie o corpo volta a boiar; fundo, fica onde parou.
-            p.vel_y = approach(p.vel_y, std::min(2.0f, below_surface * 8.0f), swim_accel * fixed_dt);
-        } else {
-            p.vel_y = approach(p.vel_y, 0.0f, swim_accel * 0.5f * fixed_dt);
-        }
+    } else if (footing.in_water) {
+        swim(p, cfg, input, footing.water, fixed_dt);
     } else {
-        if (input.jump_pressed) g_physics.jump_buffer_timer = cfg.jump_buffer;
-        else g_physics.jump_buffer_timer = std::max(0.0f, g_physics.jump_buffer_timer - fixed_dt);
-
-        bool consume_jump = (g_physics.jump_buffer_timer > 0.0f) && (g_physics.coyote_timer > 0.0f);
-        if (consume_jump) {
-            p.vel_y = cfg.jump_velocity;
-            p.on_ground = false;
-            g_physics.jump_buffer_timer = 0.0f;
-            g_physics.coyote_timer = 0.0f;
-        }
-
-        if (input.jump_released && p.vel_y > 0.0f && !flight.airborne) {
-            p.vel_y -= cfg.gravity * (cfg.jump_cancel_multiplier - 1.0f) * fixed_dt;
-        }
-
-        const float height = p.pos_y - p.ground_height;     // sobre a agua, conta a superficie
-        if (p.on_ground && !sliding) flight_settle(flight, false, fixed_dt);
-        flight_climb(flight, p, cfg, input, !p.on_ground || sliding, height, fixed_dt);
-        if (p.on_ground && !flight.burning && !(sliding && input.jump_held))   // senao o tanque vazio pairaria no paredao
-            p.jetpack_fuel = std::min(100.0f, p.jetpack_fuel + cfg.jetpack_fuel_regen * fixed_dt);
-
-        constexpr float kDustHeight = 2.5f;
-        if (flight.dust_due && height <= kDustHeight) {
-            flight.dust_due = false;
-            if (!water.present) raise_landing_dust(p, cfg, ground.height, flight.fell_at);
-        }
+        jump_and_fly(p, cfg, input, footing, fixed_dt);
     }
     // A chama aparece ate' o empuxo morrer, e no freio de pouso tambem com o tanque vazio.
     p.landing_assist_active = flight.braking;
     p.jetpack_active = flight.burning || flight.braking || flight.power > 0.02f;
     if (p.jetpack_active) p.jetpack_flame_anim += fixed_dt * 15.0f;
+}
 
+static void steer_body(Player& p, const PhysicsConfig& cfg, const PlayerPhysicsInput& input, const Footing& footing,
+                       const TerrainPhysicsProfile& terrain, Vec2 move_dir, float fixed_dt) {
+    const GroundContact& ground = footing.ground;
+    const bool sliding = footing.sliding, in_water = footing.in_water;
+    Flight& flight = g_physics.flight;
     float slope_mult = slope_speed_multiplier(ground.normal, move_dir, cfg);
     float target_speed = cfg.max_speed * terrain.speed_mult * slope_mult * (input.run ? cfg.run_multiplier : 1.0f) * input.pace;
     Vec2 target_vel = input.has_move ? vec2_scale(move_dir, target_speed) : Vec2{0.0f, 0.0f};
@@ -1007,10 +1032,8 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
         p.vel.x = approach(p.vel.x, target_vel.x, accel * fixed_dt);
         p.vel.y = approach(p.vel.y, target_vel.y, accel * fixed_dt);
     } else {
-        // ATRITO E' FORCA DE PARADA, NAO DE FREIO CONTRA O PROPRIO ANDAR: so' age sem comando de
-        // movimento. Quando agia sempre, todo terreno em que ele passava da aceleracao virava
-        // intransitavel - areia, lama e agua congelavam o jogador ("nao to conseguindo andar na agua",
-        // relato). Quem diz "este terreno e' lento" e' speed_mult; friction_mult diz quao rapido se PARA.
+        // Atrito e' forca de parada, so' age sem comando: agindo sempre, areia, lama e agua travariam o
+        // jogador. Quem diz que um terreno e' lento e' speed_mult.
         float decel = has_traction ? (cfg.ground_deceleration * terrain.decel_mult) : cfg.air_deceleration;
         p.vel.x = approach(p.vel.x, 0.0f, decel * fixed_dt);
         p.vel.y = approach(p.vel.y, 0.0f, decel * fixed_dt);
@@ -1027,7 +1050,12 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
     if (hspeed > max_hspeed && hspeed > 1e-5f) {
         p.vel = vec2_scale(p.vel, max_hspeed / hspeed);
     }
+}
 
+// false = fall_and_land() encerrou o passo.
+static bool move_body(Player& p, const World& world, const PhysicsConfig& cfg, const Footing& footing, float fixed_dt) {
+    const auto& [ground, water, in_water, climbing, sliding] = footing;
+    const Flight& flight = g_physics.flight;
     bool attached = p.on_ground && !flight.burning;
     const bool was_attached = attached;
     const float sink_speed = std::max(0.0f, vec2_dot(p.vel, ground.downhill) * ground.slope);
@@ -1043,7 +1071,7 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
     } else {
         p.on_ground = false;
         if (was_attached) p.vel_y = -sink_speed;   // perdeu o chao na beirada: sai com a queda que ja' trazia
-        if (!fall_and_land(p, world, cfg, fixed_dt)) return;
+        if (!fall_and_land(p, world, cfg, fixed_dt)) return false;
     }
 
     if (p.pos_y < 0.0f) {
@@ -1051,27 +1079,21 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
         p.vel_y = 0.0f;
         p.on_ground = true;
     }
+    return true;
+}
 
-    // ===== TETO DE INTERIOR =====
-    // A UNICA parte do mundo com teto. O motor nao sabe fazer teto de bloco (World guarda uma
-    // contagem de pilha por coluna, sem vaos, e todo bloco comeca no terreno - um "bloco de teto"
-    // seria um pilar solido do chao pra cima), entao dentro de uma sala do distrito de interiores o
-    // teto e' o que ele PODE ser: um limite de Y por area (interiors.h).
-    // Fica bem abaixo do topo da parede (3.2 contra 5 camadas), logo nao existe altura de jetpack
-    // que tire o jogador de uma sala - a saida e' a porta.
-    //
-    // NAO e' uma parede invisivel em volta da base: interior_ceiling_at() devolve 1e9 em TODO o
-    // resto do mundo, incluindo a base inteira. Voar por cima dos modulos, pousar no telhado e
-    // circular a instalacao continuam sem nenhum limite - o exterior e' vedado por ser MACICO, nao
-    // por ser bloqueado.
-    {
-        float in_ceiling = interior_ceiling_at(p.pos.x, p.pos.y) - cfg.collider_height;
-        if (p.pos_y > in_ceiling) {
-            p.pos_y = in_ceiling;
-            if (p.vel_y > 0.0f) p.vel_y = 0.0f;
-        }
+// So' as salas do distrito de interiores tem teto (interior_ceiling_at() devolve 1e9 no resto): o mundo
+// nao sabe fazer teto de bloco, entao ele e' um limite de altura, abaixo do topo das paredes.
+static void stop_at_ceiling(Player& p, const PhysicsConfig& cfg) {
+    float in_ceiling = interior_ceiling_at(p.pos.x, p.pos.y) - cfg.collider_height;
+    if (p.pos_y > in_ceiling) {
+        p.pos_y = in_ceiling;
+        if (p.vel_y > 0.0f) p.vel_y = 0.0f;
     }
+}
 
+static void turn_body(Player& p, const PhysicsConfig& cfg, const PlayerPhysicsInput& input, Vec2 move_dir, float fixed_dt) {
+    const Flight& flight = g_physics.flight;
     // Voando depressa, quem puxa para tras freia de frente, inclinado para tras, e so' entao se vira.
     constexpr float kFastFlight = 4.0f, kAgainst = -0.5f;
     const float flying_speed = flight.airborne ? vec2_length(p.vel) : 0.0f;
@@ -1093,7 +1115,23 @@ static void apply_single_physics_step(const PlayerPhysicsInput& input, float fix
     else if (p.rotation < 135.0f) p.facing_dir = 1;
     else if (p.rotation < 225.0f) p.facing_dir = 2;
     else p.facing_dir = 3;
+}
 
+static void apply_single_physics_step(const PlayerPhysicsInput& input, float fixed_dt) {
+    if (!g_world) return;
+    Player& p = g_player;
+    const World& world = *g_world;
+    const PhysicsConfig& cfg = g_physics_cfg;
+
+    begin_step(p, world, cfg);
+    const Vec2 move_dir = input.has_move ? vec2_normalize(input.move) : Vec2{0.0f, 0.0f};
+    const Footing footing = find_footing(p, world, cfg, input, move_dir);
+    const TerrainPhysicsProfile terrain = terrain_under(p, cfg, footing);
+    move_vertical(p, cfg, input, footing, fixed_dt);
+    steer_body(p, cfg, input, footing, terrain, move_dir, fixed_dt);
+    if (!move_body(p, world, cfg, footing, fixed_dt)) return;
+    stop_at_ceiling(p, cfg);
+    turn_body(p, cfg, input, move_dir, fixed_dt);
     p.can_jump = !input.jump_held;
 }
 

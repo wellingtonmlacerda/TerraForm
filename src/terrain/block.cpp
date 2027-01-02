@@ -81,6 +81,18 @@ void set_bounds(Ground& ground) {
     }
 }
 
+// Nível mais grosso é média deste: nunca sobe mais depressa.
+void set_steepness(Ground& ground, int cells, float metres) {
+    const int side = cells + 1;
+    auto at = [&](int x, int z) { return ground.vertices[(size_t)(z*side + x)].y; };
+    for (int z = 0; z < side; ++z) {
+        for (int x = 0; x < side; ++x) {
+            if (x < cells) ground.steep_x = std::max(ground.steep_x, std::fabs(at(x + 1, z) - at(x, z))/metres);
+            if (z < cells) ground.steep_z = std::max(ground.steep_z, std::fabs(at(x, z + 1) - at(x, z))/metres);
+        }
+    }
+}
+
 }  // namespace
 
 Topology make_topology(int cells, int step) {
@@ -182,6 +194,7 @@ Ground build_fine_ground(const Region& region) {
             drop = std::max(drop, high - low);
         }
     }
+    set_steepness(ground, kFineCells, 0.5f);
     add_skirt(ground, kFineCells, drop + 0.1f);
     set_bounds(ground);
     return ground;
@@ -225,6 +238,7 @@ Ground build_far_ground(const Region& region) {
             for (int level = kFineLevels; level < kLevels; ++level) drop = std::max(drop, std::fabs(height_on_edge(k, 1 << level, far_edge) - raw));
         }
     }
+    set_steepness(ground, kFarCells, 0.5f*(float)kStep);
     add_skirt(ground, kFarCells, 2.0f*drop + 0.5f);
     set_bounds(ground);
     return ground;

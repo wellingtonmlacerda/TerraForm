@@ -89,6 +89,42 @@ TEST(objetos, malhas_sem_defeito) {
 }
 
 // Partes moveis giram nos eixos do modelo: o repouso de todo osso e' sem giro.
+// A placa pula as faces de tras so' das pecas fechadas: uma folha solta entre elas viraria um vao na tela.
+TEST(objetos, folha_solta_nao_passa_por_peca_fechada) {
+    std::vector<gfx::ModelVertex> vertices;
+    std::vector<uint32_t> indices;
+    auto triangle = [&](Vector3 a, Vector3 b, Vector3 c, uint8_t bone = 0) {
+        for (const Vector3& p : {a, b, c}) {
+            gfx::ModelVertex v{};
+            v.position = p;
+            v.bones[0] = bone;
+            v.weights[0] = 255;
+            indices.push_back((uint32_t)vertices.size());
+            vertices.push_back(v);
+        }
+    };
+    auto pyramid = [&](float x, bool inside_out, uint8_t last_bone) {
+        const Vector3 o{x, 0, 0}, a{x + 1, 0, 0}, b{x, 1, 0}, c{x, 0, 1};
+        auto face = [&](Vector3 p, Vector3 q, Vector3 r, uint8_t bone = 0) { inside_out ? triangle(p, r, q, bone) : triangle(p, q, r, bone); };
+        face(o, b, a);
+        face(o, a, c);
+        face(o, c, b);
+        face(a, b, c, last_bone);
+    };
+    triangle({9, 0, 0}, {10, 0, 0}, {9, 1, 0});
+    pyramid(0, false, 0);
+    pyramid(3, true, 0);
+    pyramid(6, false, 1);
+    const size_t all = indices.size();
+
+    const int closed = gfx::closed_parts_first(vertices, indices);
+    CHECK_EQ(closed, 12);
+    CHECK_EQ(indices.size(), all);
+    for (int i = 0; i < closed; ++i) CHECK_LE(vertices[indices[(size_t)i]].position.x, 1.0f);
+    std::sort(indices.begin(), indices.end());
+    for (size_t i = 0; i < all; ++i) CHECK_EQ((size_t)indices[i], i);
+}
+
 TEST(objetos, partes_sem_giro_no_repouso) {
     for (const PropInfo& info : prop_list()) {
         CASE(info.name);

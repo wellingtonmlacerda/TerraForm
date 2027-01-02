@@ -68,9 +68,11 @@ void RockDraw::unload() {
 void RockDraw::resize(int blocks) {
     for (int i = 0; i < (int)m_blocks.size(); ++i) clear(i);
     m_blocks.assign((size_t)blocks, Block{});
+    m_used.clear();
 }
 
 void RockDraw::clear(int index) {
+    m_used.clear();
     Block& block = m_blocks[(size_t)index];
     if (block.vertex_array) {
         glDeleteVertexArrays(1, &block.vertex_array);
@@ -80,6 +82,7 @@ void RockDraw::clear(int index) {
 }
 
 void RockDraw::set(int index, const Outcrops& outcrops, std::vector<Stone> stones) {
+    m_used.clear();
     Block& block = m_blocks[(size_t)index];
     block.stones = std::move(stones);
     std::sort(block.stones.begin(), block.stones.end(), [](const Stone& a, const Stone& b) { return stone_reach(a, 1e9f) > stone_reach(b, 1e9f); });
@@ -137,6 +140,9 @@ size_t RockDraw::bytes() const {
 void RockDraw::draw(gfx::Pass pass, Vector3 eye, float reach) {
     if (!m_ready || pass == gfx::Pass::Transparent) return;
     const bool shadow = pass == gfx::Pass::Shadow;
+    if (m_used.empty())
+        for (const Block& block : m_blocks)
+            if (block.indices || !block.stones.empty()) m_used.push_back(&block);
     draw_outcrops(shadow, reach);
     draw_stones(shadow, eye, reach);
     glBindVertexArray(0);
@@ -148,7 +154,8 @@ void RockDraw::draw_outcrops(bool shadow, float reach) {
     glUseProgram(program.shader.id);
     glUniformMatrix4fv(program.mvp, 1, GL_FALSE, MatrixToFloatV(MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection())).v);
     glUniform2f(program.slide, 0.78f*reach, 0.94f*reach);
-    for (const Block& block : m_blocks) {
+    for (const Block* used : m_used) {
+        const Block& block = *used;
         if (!block.indices || !gfx::visible(block.center, block.radius)) continue;
         glBindVertexArray(block.vertex_array);
         glDrawElements(GL_TRIANGLES, block.indices, GL_UNSIGNED_INT, nullptr);
@@ -158,7 +165,8 @@ void RockDraw::draw_outcrops(bool shadow, float reach) {
 void RockDraw::draw_stones(bool shadow, Vector3 eye, float reach) {
     for (auto& lods : m_buckets)
         for (auto& bucket : lods) bucket.clear();
-    for (const Block& block : m_blocks) {
+    for (const Block* used : m_used) {
+        const Block& block = *used;
         if (block.stones.empty()) continue;
         const float dx = std::max(std::fabs(block.stones_center.x - eye.x) - 16.0f, 0.0f), dz = std::max(std::fabs(block.stones_center.z - eye.z) - 16.0f, 0.0f);
         const float nearest = std::hypot(dx, dz);

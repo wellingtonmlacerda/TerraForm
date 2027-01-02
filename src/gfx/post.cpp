@@ -18,11 +18,11 @@ constexpr int kBloomLevels = 6;
 constexpr float kBloomThreshold = 1.1f;     // já exposto: logo acima do branco do sol na areia
 constexpr float kOcclusion = 0.9f;
 
-Shader s_ssao{}, s_ssao_blur{}, s_bloom_down{}, s_bloom_up{}, s_composite{}, s_present{};
+Shader s_ssao{}, s_ssao_blur{}, s_bloom_down{}, s_bloom_up{}, s_composite{}, s_smooth{}, s_enlarge{};
 int s_threshold_loc = -1, s_amount_loc = -1;
-int s_brightness_loc = -1, s_enlarge_loc = -1;
+int s_brightness_loc = -1;
 unsigned s_empty_vao = 0, s_depth = 0;
-Target s_scene, s_image, s_ao, s_ao_blurred, s_bloom[kBloomLevels];
+Target s_scene, s_image, s_smoothed, s_ao, s_ao_blurred, s_bloom[kBloomLevels];
 
 struct Finish { int width = 0, height = 0; float bloom = 0.0f, vignette = 0.0f, brightness = 1.0f; };
 Finish s_last;              // como o último quadro foi terminado
@@ -51,6 +51,7 @@ void free_target(Target& target) {
 void free_targets() {
     free_target(s_scene);
     free_target(s_image);
+    free_target(s_smoothed);
     free_target(s_ao);
     free_target(s_ao_blurred);
     for (Target& level : s_bloom) free_target(level);
@@ -99,19 +100,19 @@ bool load() {
     s_bloom_down = load_shader("screen.vs", "bloom_down.fs");
     s_bloom_up = load_shader("screen.vs", "bloom_up.fs");
     s_composite = load_shader("screen.vs", "composite.fs");
-    s_present = load_shader("screen.vs", "present.fs");
-    if (!s_ssao.id || !s_ssao_blur.id || !s_bloom_down.id || !s_bloom_up.id || !s_composite.id || !s_present.id) return false;
+    s_smooth = load_shader("screen.vs", "smooth.fs");
+    s_enlarge = load_shader("screen.vs", "enlarge.fs");
+    if (!s_ssao.id || !s_ssao_blur.id || !s_bloom_down.id || !s_bloom_up.id || !s_composite.id || !s_smooth.id || !s_enlarge.id) return false;
     s_threshold_loc = glGetUniformLocation(s_bloom_down.id, "uThreshold");
     s_amount_loc = glGetUniformLocation(s_composite.id, "uAmount");
     s_brightness_loc = glGetUniformLocation(s_composite.id, "uBrightness");
-    s_enlarge_loc = glGetUniformLocation(s_present.id, "uEnlarge");
     glGenVertexArrays(1, &s_empty_vao);
     return true;
 }
 
 void unload() {
     free_targets();
-    for (Shader* shader : {&s_ssao, &s_ssao_blur, &s_bloom_down, &s_bloom_up, &s_composite, &s_present}) {
+    for (Shader* shader : {&s_ssao, &s_ssao_blur, &s_bloom_down, &s_bloom_up, &s_composite, &s_smooth, &s_enlarge}) {
         if (shader->id) UnloadShader(*shader);
         *shader = {};
     }
@@ -135,6 +136,7 @@ bool resize(int width, int height) {
     const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 
     s_image = make_target(width, height, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    s_smoothed = make_target(width, height, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
     s_ao = make_target((width + 1) / 2, (height + 1) / 2, GL_RG16F, GL_RG, GL_HALF_FLOAT);
     s_ao_blurred = make_target(s_ao.width, s_ao.height, GL_RG16F, GL_RG, GL_HALF_FLOAT);
     for (int i = 0; i < kBloomLevels; ++i)
@@ -173,10 +175,15 @@ void run(int window_width, int window_height, float bloom, float vignette, float
     glUniform1f(s_brightness_loc, brightness);
     fill(s_composite, s_image);
 
+    // Procurar borda é caro: com a cena menor que a janela, faz-se isso no tamanho dela e só depois se amplia.
     bind(0, s_image.texture);
-    glUseProgram(s_present.id);
-    glUniform1f(s_enlarge_loc, s_image.width < window_width ? 1.0f : 0.0f);
-    fill(s_present, 0, window_width, window_height);
+    if (s_image.width < window_width) {
+        fill(s_smooth, s_smoothed);
+        bind(0, s_smoothed.texture);
+        fill(s_enlarge, 0, window_width, window_height);
+    } else {
+        fill(s_smooth, 0, window_width, window_height);
+    }
 
     for (int unit = 3; unit >= 0; --unit) bind(unit, 0);
     glUseProgram(0);

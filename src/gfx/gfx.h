@@ -130,12 +130,19 @@ struct Drops {
 void draw_drops(const Drops& drops);
 void end_frame();
 float scene_scale();                        // resolução da cena sobre a da janela, neste quadro
+void restart_scale();                       // esquece a resolução escolhida até aqui: recomeça do máximo
+// Depois de cada troca de quadro com a janela oculta: nela a troca não espera ninguém, e a fila da placa cresceria sem
+// fim. Segura o processador dois quadros à frente da placa, como o driver faz com a janela à vista.
+void limit_queue();
 void shutdown();
 
 // Esfera que aparece no passe atual (câmera ou cascata de sombra).
 bool visible(Vector3 center, float radius);
 // Os planos de visible(), virados para dentro: para guardar uma escolha enquanto a câmera quase não muda.
 const std::array<Vector4, 6>& view_planes();
+
+// Para onde está o sol do quadro, ou a lua: unitário, do chão para ela.
+Vector3 light_direction();
 
 // Sombra do que fica parado: refazer os vértices a cada quadro e cascata custava mais que o resto do
 // passe. `emit` desenha no rlgl só quando `key` muda; no mais, a malha gravada volta direto da placa.
@@ -185,7 +192,7 @@ struct Emissive {
 Vector3 to_linear(Vector3 srgb);
 Vector3 from_display(Vector3 srgb);
 
-// Mediana por quadro desde a última leitura, em ms.
+// Custo por quadro desde a última leitura, em ms, sem contar os quadros que destoam.
 struct Timings { double shadow_cpu, shadow_gpu, scene_gpu, post_gpu; };
 Timings take_timings();
 

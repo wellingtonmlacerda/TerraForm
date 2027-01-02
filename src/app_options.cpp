@@ -19,8 +19,9 @@ const char* app_options_usage() {
         "  --load <save>         abre este save, sem nunca gravar nele\n"
         "  --size <LxA>          tamanho da janela (padrao 1280x720)\n"
         "  --verify <all|a,b>    gera as capturas das cenas e sai (exige --out)\n"
-        "  --out <pasta>         onde gravar as capturas e o report.json\n"
-        "  --scale <60..100>     resolucao da cena nas capturas, em % da janela (padrao 100)\n"
+        "  --bench <all|a,b>     mede os quadros por segundo das cenas, como em jogo, e sai (exige --out)\n"
+        "  --out <pasta>         onde gravar as capturas e o report.json, ou o bench.json\n"
+        "  --scale <60..100>     resolucao da cena, em % da janela (capturas: 100; --bench: a do jogo)\n"
         "  --no-hud              capturas de mundo sem a interface por cima\n"
         "  --list                lista as cenas e sai\n"
         "  --help                mostra este resumo e sai\n";
@@ -70,7 +71,8 @@ bool parse_app_options(int argc, const char* const* argv, AppOptions& out, std::
         if (arg == "--help")   { out.help = true; continue; }
 
         const bool takes_value = arg == "--data-dir" || arg == "--seed" || arg == "--load" ||
-                                 arg == "--size" || arg == "--scale" || arg == "--verify" || arg == "--out";
+                                 arg == "--size" || arg == "--scale" || arg == "--verify" ||
+                                 arg == "--bench" || arg == "--out";
         if (!takes_value) {
             out_error = "opcao desconhecida: " + arg;
             return false;
@@ -107,10 +109,10 @@ bool parse_app_options(int argc, const char* const* argv, AppOptions& out, std::
                 return false;
             }
         } else {
-            out.verify = true;
+            (arg == "--bench" ? out.bench : out.verify) = true;
             out.scenes = split_commas(value);
             if (out.scenes.empty()) {
-                out_error = "--verify precisa de 'all' ou de nomes de cena";
+                out_error = arg + " precisa de 'all' ou de nomes de cena";
                 return false;
             }
             for (const std::string& name : out.scenes) {
@@ -119,8 +121,12 @@ bool parse_app_options(int argc, const char* const* argv, AppOptions& out, std::
         }
     }
 
-    if (out.verify && out.out_dir.empty()) {
-        out_error = "--verify precisa de --out <pasta>";
+    if (out.verify && out.bench) {
+        out_error = "--verify e --bench nao combinam: um para o relogio, o outro mede com ele andando";
+        return false;
+    }
+    if ((out.verify || out.bench) && out.out_dir.empty()) {
+        out_error = std::string(out.bench ? "--bench" : "--verify") + " precisa de --out <pasta>";
         return false;
     }
     if (out.has_seed && !out.load_path.empty()) {

@@ -591,98 +591,101 @@ bool creature_weak_ahead(const Creature& c, const Vec3& ray_o, const Vec3& ray_d
            ray_hits(c, v3(ray_o), v3(ray_d), tier().range, tier().hit_radius, hit) && hit.part == Part::Core;
 }
 
-static void fire(const Vec3& ray_o, const Vec3& ray_d, float charge) {
-    const WeaponTier& w = tier();
-    const float raw = shot_damage(w, charge);
-    s_cooldown = w.cooldown;
-    s_shot_charge = charge;
-    s_muzzle_time = kMuzzleSeconds;
-    s_heat = std::min(1.0f, s_heat + 0.42f*w.cooldown + 0.25f*charge);
-
-    const Vector3 origin = v3(ray_o), way = v3(ray_d);
-    float reach = w.range;
-    int target = -1;
-    RayHit hit{reach, Part::Body, -1}, probe;
-    for (size_t i = 0; i < g_creatures.size(); ++i)
-        if (ray_hits(g_creatures[i], origin, way, reach, w.hit_radius, probe) && probe.distance < reach) {
-            reach = probe.distance;
-            hit = probe;
-            target = (int)i;
-        }
+// O que o tiro encontrou primeiro.
+struct ShotTarget {
+    float reach;
+    RayHit hit;                 // da criatura
+    int creature = -1;
     size_t nest = 0;
-    float nest_distance = reach;
-    const bool at_nest = nest_ray(origin, way, reach, nest_distance, nest);
-    if (at_nest) {
-        reach = nest_distance;
-        target = -1;
-    }
+    bool at_nest = false, at_ground = false, at_object = false;
+    bool anything() const { return creature >= 0 || at_ground || at_nest || at_object; }
+};
 
-    // O terreno para o tiro: nada de acertar quem esta' atras do morro.
-    bool at_ground = false;
-    if (g_world) {
-        constexpr float kStep = 0.15f;
-        auto inside = [&](float t) {
-            const Vector3 p = Vector3Add(origin, Vector3Scale(way, t));
-            const int tx = world_to_tile(p.x), tz = world_to_tile(p.z);
-            if (!g_world->in_bounds(tx, tz)) return true;
-            // O teto da coluna descarta quase todo o caminho sem calcular a superficie.
-            const float above = get_block_height(object_block_at(*g_world, tx, tz)) + (float)g_world->stack_height_at(tx, tz);
-            return p.y <= terrain_ceiling_y(*g_world, tx, tz) + above && p.y <= terrain_rest_y(*g_world, p.x, p.z);
-        };
-        for (float t = 0.3f; t < reach; t += kStep) {
-            if (!inside(t)) continue;
-            float out = t - kStep, in = t;
-            for (int i = 0; i < 6; ++i) (inside(0.5f*(out + in)) ? in : out) = 0.5f*(out + in);
-            reach = in;
-            at_ground = true;
-            target = -1;
-            break;
+static void aim_at_creatures(ShotTarget& shot, Vector3 origin, Vector3 way, float margin) {
+    RayHit probe;
+    for (size_t i = 0; i < g_creatures.size(); ++i)
+        if (ray_hits(g_creatures[i], origin, way, shot.reach, margin, probe) && probe.distance < shot.reach) {
+            shot.reach = probe.distance;
+            shot.hit = probe;
+            shot.creature = (int)i;
         }
+    float nest_distance = shot.reach;
+    shot.at_nest = nest_ray(origin, way, shot.reach, nest_distance, shot.nest);
+    if (shot.at_nest) {
+        shot.reach = nest_distance;
+        shot.creature = -1;
     }
-    // Caixa ou pedra solta na frente: leva o tiro e sai do lugar.
-    const bool at_object = loose::shoot(ray_o, ray_d, reach, (14.0f + 6.0f*(float)weapon_level())*(1.0f + 2.5f*charge));
-    if (at_object) {
-        at_ground = false;
-        target = -1;
-    }
-    // O traco sai do cano, nao do olho da camera (pedido do jogador).
-    s_trace_a = get_weapon_muzzle_pos();
-    s_trace_b = vec3_add(ray_o, vec3_scale(ray_d, reach));
-    s_trace_time = w.trace*(1.0f + charge);
-    if (charge > 0.0f) fx_shake(0.30f*charge, player_chest());      // o som deste ja' saiu, ao soltar
-    else play_laser_fire_sound();
-    rumble(Rumble::Shot);
-    make_noise(g_player.pos.x, g_player.pos.y, kHearShot);
-    if (target < 0 && !at_ground && !at_nest && !at_object) return;
+}
 
-    const Vector3 at = v3(s_trace_b), back = Vector3Scale(way, -1.0f);
+// O terreno para o tiro: nada de acertar quem esta' atras do morro.
+static void stop_at_ground(ShotTarget& shot, Vector3 origin, Vector3 way) {
+    if (!g_world) return;
+    constexpr float kStep = 0.15f;
+    auto inside = [&](float t) {
+        const Vector3 p = Vector3Add(origin, Vector3Scale(way, t));
+        const int tx = world_to_tile(p.x), tz = world_to_tile(p.z);
+        if (!g_world->in_bounds(tx, tz)) return true;
+        // O teto da coluna descarta quase todo o caminho sem calcular a superficie.
+        const float above = get_block_height(object_block_at(*g_world, tx, tz)) + (float)g_world->stack_height_at(tx, tz);
+        return p.y <= terrain_ceiling_y(*g_world, tx, tz) + above && p.y <= terrain_rest_y(*g_world, p.x, p.z);
+    };
+    for (float t = 0.3f; t < shot.reach; t += kStep) {
+        if (!inside(t)) continue;
+        float out = t - kStep, in = t;
+        for (int i = 0; i < 6; ++i) (inside(0.5f*(out + in)) ? in : out) = 0.5f*(out + in);
+        shot.reach = in;
+        shot.at_ground = true;
+        shot.creature = -1;
+        break;
+    }
+}
+
+static ShotTarget find_target(const Vec3& ray_o, const Vec3& ray_d, float charge) {
+    const WeaponTier& w = tier();
+    ShotTarget shot{w.range, {w.range, Part::Body, -1}};
+    const Vector3 origin = v3(ray_o), way = v3(ray_d);
+    aim_at_creatures(shot, origin, way, w.hit_radius);
+    stop_at_ground(shot, origin, way);
+    // Caixa ou pedra solta na frente: leva o tiro e sai do lugar.
+    shot.at_object = loose::shoot(ray_o, ray_d, shot.reach, (14.0f + 6.0f*(float)weapon_level())*(1.0f + 2.5f*charge));
+    if (shot.at_object) {
+        shot.at_ground = false;
+        shot.creature = -1;
+    }
+    return shot;
+}
+
+static void impact_flash(Vector3 at, Vector3 back, float charge) {
+    const WeaponTier& w = tier();
     {
         const SoundFrom here(at.x, at.z);
         play_laser_impact_sound();
     }
     fx_flash(at, (0.16f + 0.05f*(float)weapon_level())*(1.0f + 1.4f*charge), w.core, 0.10f + 0.06f*charge);
     if (charge > 0.0f) fx_sparks(at, back, (int)std::lround(14.0f*charge), 5.5f, w.halo);
-    if (at_object) {
-        fx_sparks(at, back, 8, 3.6f, {1.0f, 0.72f, 0.36f});
-        fx_chips(at, back, 3, 0.02f, {0.34f, 0.29f, 0.25f});
-        return;
-    }
-    if (at_ground) {
-        const Vector3 normal = v3(terrain_surface_normal(*g_world, at.x, at.z));
-        fx_sparks(at, Vector3Scale(normal, 0.9f), 6, 3.2f, {1.0f, 0.72f, 0.36f});
-        fx_ring(at, w.ring_radius*(1.0f + 0.6f*charge), w.ring_chunks);
-        fx_smoke(at, normal, 0.07f*(1.0f + charge), 1.1f, 0.24f);
-        fx_scorch(at, (0.22f + 0.05f*(float)weapon_level())*(1.0f + charge));
-        return;
-    }
-    rumble(Rumble::Hit);
-    if (at_nest) {
-        wound_nest(nest, (int)std::lround(raw), at);
-        g_laser_hit_timer = 0.12f;
-        return;
-    }
+}
 
-    Creature& c = g_creatures[(size_t)target];
+static void hit_object(Vector3 at, Vector3 back) {
+    fx_sparks(at, back, 8, 3.6f, {1.0f, 0.72f, 0.36f});
+    fx_chips(at, back, 3, 0.02f, {0.34f, 0.29f, 0.25f});
+}
+
+static void hit_ground(Vector3 at, float charge) {
+    const WeaponTier& w = tier();
+    const Vector3 normal = v3(terrain_surface_normal(*g_world, at.x, at.z));
+    fx_sparks(at, Vector3Scale(normal, 0.9f), 6, 3.2f, {1.0f, 0.72f, 0.36f});
+    fx_ring(at, w.ring_radius*(1.0f + 0.6f*charge), w.ring_chunks);
+    fx_smoke(at, normal, 0.07f*(1.0f + charge), 1.1f, 0.24f);
+    fx_scorch(at, (0.22f + 0.05f*(float)weapon_level())*(1.0f + charge));
+}
+
+struct Damage {
+    float dealt;
+    bool weak, guarded;
+};
+
+// Pode rebaixar hit.part: nucleo fechado do Guardiao conta como corpo.
+static Damage damage_to(Creature& c, RayHit& hit, float raw, Vector3 back) {
     const EnemyArchetype& a = enemy_archetype(c.type);
     const Habits& habits = habits_of(c.type);
     // A defesa sai de CADA tiro, com piso 1: arma fraca sofre muito mais contra carapaca.
@@ -707,7 +710,12 @@ static void fire(const Vec3& ray_o, const Vec3& ray_d, float charge) {
         dealt *= 0.5f;
         guarded = true;
     }
-    g_laser_hit_timer = weak ? 0.20f : 0.12f;
+    return {dealt, weak, guarded};
+}
+
+static void creature_hit_feedback(const Creature& c, const Damage& damage, Vector3 at, Vector3 back) {
+    const EnemyArchetype& a = enemy_archetype(c.type);
+    const bool weak = damage.weak, guarded = damage.guarded;
     const Vector3 glow{a.eye_r, a.eye_g, a.eye_b};
     if (weak) {
         // Retorno proprio do ponto fraco: som, clarao na cor do nucleo e respingo.
@@ -724,13 +732,62 @@ static void fire(const Vec3& ray_o, const Vec3& ray_d, float charge) {
         fx_chips(at, back, 4, 0.022f, {0.24f, 0.20f, 0.22f});
     }
     fx_smoke(at, back, 0.05f, 0.9f, 0.22f);
-    if (wound((size_t)target, std::max(1, (int)std::lround(dealt)), at, way, 2.6f + 6.5f*charge, hit.part, hit.bone)) return;
-    // O carregado corta o golpe de quem e' leve, onde quer que pegue, e a deixa um instante sem reagir.
-    if (charge <= 0.0f || a.flinch_scale < 0.5f || c.hop > 0.0f) return;
+}
+
+// O carregado corta o golpe de quem e' leve, onde quer que pegue, e a deixa um instante sem reagir.
+static void stagger(Creature& c, float charge) {
+    if (charge <= 0.0f || enemy_archetype(c.type).flinch_scale < 0.5f || c.hop > 0.0f) return;
     if (c.attack.act != creatures::Act::None) cancel_attack(c);
     c.stun = std::max(c.stun, 0.45f*charge);
     c.melee_wait = std::max(c.melee_wait, 0.6f);
     c.ranged_wait = std::max(c.ranged_wait, 1.0f);
+}
+
+static void hit_creature(ShotTarget& shot, Vector3 at, Vector3 way, float raw, float charge) {
+    const size_t target = (size_t)shot.creature;
+    Creature& c = g_creatures[target];
+    const Vector3 back = Vector3Scale(way, -1.0f);
+    const Damage damage = damage_to(c, shot.hit, raw, back);
+    g_laser_hit_timer = damage.weak ? 0.20f : 0.12f;
+    creature_hit_feedback(c, damage, at, back);
+    if (wound(target, std::max(1, (int)std::lround(damage.dealt)), at, way, 2.6f + 6.5f*charge, shot.hit.part, shot.hit.bone)) return;
+    stagger(c, charge);
+}
+
+static void fire(const Vec3& ray_o, const Vec3& ray_d, float charge) {
+    const WeaponTier& w = tier();
+    const float raw = shot_damage(w, charge);
+    s_cooldown = w.cooldown;
+    s_shot_charge = charge;
+    s_muzzle_time = kMuzzleSeconds;
+    s_heat = std::min(1.0f, s_heat + 0.42f*w.cooldown + 0.25f*charge);
+
+    ShotTarget shot = find_target(ray_o, ray_d, charge);
+    // O traco sai do cano, nao do olho da camera.
+    s_trace_a = get_weapon_muzzle_pos();
+    s_trace_b = vec3_add(ray_o, vec3_scale(ray_d, shot.reach));
+    s_trace_time = w.trace*(1.0f + charge);
+    if (charge > 0.0f) fx_shake(0.30f*charge, player_chest());      // o som deste ja' saiu, ao soltar
+    else play_laser_fire_sound();
+    rumble(Rumble::Shot);
+    make_noise(g_player.pos.x, g_player.pos.y, kHearShot);
+    if (!shot.anything()) return;
+
+    const Vector3 way = v3(ray_d), at = v3(s_trace_b), back = Vector3Scale(way, -1.0f);
+    impact_flash(at, back, charge);
+    if (shot.at_object) {
+        hit_object(at, back);
+    } else if (shot.at_ground) {
+        hit_ground(at, charge);
+    } else {
+        rumble(Rumble::Hit);
+        if (shot.at_nest) {
+            wound_nest(shot.nest, (int)std::lround(raw), at);
+            g_laser_hit_timer = 0.12f;
+        } else {
+            hit_creature(shot, at, way, raw, charge);
+        }
+    }
 }
 
 void try_fire_laser_pistol(const Vec3& ray_o, const Vec3& ray_d, float dt) {

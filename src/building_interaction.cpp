@@ -36,27 +36,9 @@
 #include <string>
 #include <vector>
 
-// ============= Building Interaction (Build Menu / Mining / Placement) =============
-// Extracted verbatim from main.cpp - see building_interaction.h for the full
-// extraction-stage description of the two areas covered (build-menu render, build-menu
-// input + mining/placement raycast).
+// Mira, mineracao e colocacao no mundo.
 
-// Globals still defined in main.cpp (owner stays main.cpp - not part of this extraction),
-// same "own local extern declaration" pattern used by every other extracted .cpp file
-// (e.g. g_base_energy/etc. in modules_building.cpp, g_settings_selection/etc. in
-// ui_menu.cpp).
-//
-// g_show_build_menu/g_build_menu_selection/g_base_x/g_base_y/g_has_target/g_target_x/
-// g_target_y/g_target_in_range/g_terraform/g_surface_dirty/g_mining_cfg/
-// g_player_visual_cfg were already non-static in main.cpp (needed by other extracted
-// modules already) - this file just adds its own extern declarations for them too.
-//
-// g_has_place_target/g_place_x/g_place_y/g_place_in_range/g_place_cd/
-// g_mine_block_x/g_mine_block_y/g_mine_progress/g_mine_hits/
-// g_mine_hit_timer lost "static" in main.cpp for this stage: they used to be touched only
-// by update_game()'s own mining/placement code (now moved here), so this is the first
-// cross-translation-unit use of each - same reasoning as every other "lost static" comment
-// in this codebase's extraction stages.
+// Definidos em main.cpp.
 extern bool g_show_build_menu;
 extern int g_build_menu_selection;
 extern int g_base_x;
@@ -85,24 +67,12 @@ extern bool g_surface_dirty;
 extern MiningConfig g_mining_cfg;
 extern PlayerVisualConfig g_player_visual_cfg;
 
-// kBaseEnergyMax/kBaseWaterMax/kBaseOxygenMax/kBaseFoodMax/kBaseIntegrityMax are
-// compile-time literals (not mutable state) defined in main.cpp; kept here as this file's
-// own copy rather than shared via extern - same pattern already used by
-// modules_building.cpp/ui_hud.cpp/minimap.cpp/sky.cpp/lighting.cpp.
 static constexpr float kBaseEnergyMax = 500.0f;
 static constexpr float kBaseWaterMax = 200.0f;
 static constexpr float kBaseOxygenMax = 200.0f;
 static constexpr float kBaseFoodMax = 200.0f;
 static constexpr float kBaseIntegrityMax = 100.0f;
 
-// ============= Named raycast/placement helpers (formerly local [&]-capturing lambdas) =====
-// The five functions below used to be local lambdas inside update_game()'s mining/placement
-// block, capturing their enclosing scope by reference ([&]). This is the highest-value
-// mechanical change of this extraction stage: converting them to named, explicit-parameter
-// functions is what a later redesign of the construction/placement system builds on.
-
-// Formerly "auto placeable_tile = [&](Block b) -> bool { ... }" - body only ever touched
-// its parameter (no captures actually used), so it converts directly to a plain function.
 static bool placeable_tile(Block b) {
     if (is_base_structure(b)) return false;
     if (is_module(b)) return false;
@@ -112,8 +82,6 @@ static bool placeable_tile(Block b) {
     return !is_solid(b); // walkable pode ser substituido
 }
 
-// Formerly "auto blocks_raycast = [&](Block b) -> bool { ... }" - same treatment, also
-// purely a function of Block.
 static bool blocks_raycast(Block b) {
     if (b == Block::Air) return false;
     if (is_ground_like(b)) return true; // permite selecionar/minerar o chao corretamente
@@ -124,11 +92,6 @@ static bool blocks_raycast(Block b) {
     return is_solid(b);
 }
 
-// Formerly "auto ray_aabb_hit = [&](const Vec3& bmin, const Vec3& bmax, float& out_t) -> bool
-// { ... }" - captured ray_o/ray_d/ray_max from the enclosing scope; those are now explicit
-// parameters. The nested "axis_test" lambda only captures locals of this function
-// (tmin/tmax/eps by reference) - it doesn't cross the function boundary, so it stays a
-// nested lambda exactly as before.
 static bool ray_aabb_hit(Vec3 ray_o, Vec3 ray_d, float ray_max, const Vec3& bmin, const Vec3& bmax, float& out_t) {
     float tmin = 0.0f;
     float tmax = ray_max;
@@ -181,15 +144,7 @@ static bool inside_ground(const World& world, Vec3 p, int tx, int tz) {
     return p.y <= terrain_surface_y(world, p.x, p.z) || (terrain_water_level(world, p.x, p.z, level) && p.y <= level);
 }
 
-// Formerly "auto placeable_tile_for_place = [&](Block b) -> bool { ... }" - identical body
-// to placeable_tile() above (pre-existing duplication in the original code, not something
-// this mechanical stage fixes), so it stays a separate named function with the same name it
-// had as a lambda.
-// Empilhamento: quando o alvo mirado ja e solido mas a coluna ainda tem espaco na pilha
-// (World::kMaxStackExtra), a colocacao empilha em cima em vez de procurar uma coluna vazia
-// adjacente. So usado dentro deste arquivo (mira e acao de colocar estao na mesma unidade
-// de traducao), por isso fica static local em vez de seguir o padrao extern/main.cpp usado
-// pelos outros globais de mira/colocacao acima.
+// O alvo ja' e' solido mas a coluna ainda tem espaco na pilha: colocar empilha em cima.
 static bool g_place_is_stack = false;
 SESSION_STATE(g_place_is_stack);
 
@@ -200,18 +155,6 @@ static bool placeable_tile_for_place(Block b) {
     return !is_solid(b); // chao/walkable pode ser substituido
 }
 
-// ============= Menu de Construcao: MOVIDO =============
-// render_build_menu() e update_build_menu_input() sairam deste arquivo para
-// src/ui_build_menu.h/.cpp, onde foram reescritos (layout de 3 colunas com categorias, cards e
-// painel de detalhes, no lugar da lista vertical de texto).
-//
-// Este arquivo e' sobre mineracao/colocacao no mundo; o menu virou um subsistema de UI proprio -
-// mesmo padrao das outras extracoes (ui_hud, ui_menu, minimap...). Alem do tamanho, havia um motivo
-// concreto: a lista de modulos construiveis estava DUPLICADA nas duas funcoes que sairam, uma em
-// cada, com um comentario admitindo que a segunda "matches render order". Essa lista agora e' dado
-// (kBuildables, modules_building.h) e nenhuma das duas a redeclara.
-
-// ============= Mining / placement raycast + actions =============
 // Clicar num botao redondo da HUD nao pode minerar, construir nem disparar (ver ui_hud.h); a tecla de
 // interagir, com um lugar da missao ao alcance, e' da missao.
 bool using_tool(int player) {
@@ -243,6 +186,12 @@ static constexpr float kReach = 4.2f;       // alcance de interacao (minerar/col
 static bool overlaps_player(int tx, int tz) {
     return tile_max(tx) > g_player.pos.x - g_player.w * 0.5f && tile_min(tx) < g_player.pos.x + g_player.w * 0.5f &&
            tile_max(tz) > g_player.pos.y - g_player.h * 0.5f && tile_min(tz) < g_player.pos.y + g_player.h * 0.5f;
+}
+
+static float distance_to_tile(int tx, int tz) {
+    const float dx = tile_center(tx) - g_player.pos.x;
+    const float dz = tile_center(tz) - g_player.pos.y;
+    return std::sqrt(dx * dx + dz * dz);
 }
 
 // ============= Mira sem cursor (docs/design/controle-e-cooperativo.md, 1.4) =============
@@ -330,94 +279,81 @@ static void aim_without_cursor(Vec2 seen, bool saw, float dt) {
     aim.refusal = aim.ghost ? place_refusal() : "";
 }
 
-// Extracted verbatim from update_game() (original lines ~2440-2899): mouse targeting,
-// the mining/placement raycast (using the named helpers above instead of local lambdas),
-// the mining action (progress/hits/particles/block breaking/drops), item pickup, the
-// placement action (RMB), and the particle simulation step.
-void update_mining_and_placement(float dt) {
-    // Ao volante nao ha' ferramenta nem mira; o que estiver no chao ainda e' recolhido.
-    if (rover::driving()) {
-        g_has_target = g_target_in_range = g_has_place_target = g_place_in_range = g_place_is_stack = false;
-        g_target_drop = -1;
-        s_pad_aim = {};
-        update_item_drops(dt);
-        return;
-    }
+// ============= O que esta' sob a mira =============
+struct AimRay {
+    Vec3 origin, dir;
+    float max;
+};
 
-    // Atualizar camera antes do targeting, para a mira (+) do centro bater com o raycast.
-    update_camera_for_frame();
-
-    // ============= TARGETING 3D (Estilo Minicraft) =============
-    // A mira (+) segue o mouse (com controle, o centro da tela); o raycast parte da camera nessa direcao.
-    g_has_target = false;
-    g_target_in_range = false;
-    g_has_place_target = false;
-    g_place_in_range = false;
-    g_place_is_stack = false;
-    g_target_drop = -1;
-
-    Vec3 ray_o = g_camera.position;
-    Vec3 ray_d = aim_ray();
-    float ray_max = std::clamp(g_camera.effective_distance + kReach + 3.0f, 8.0f, 55.0f);
-
-    // Pistola de Laser equipada: dispara em vez de minerar/construir - intercepta ANTES de
-    // qualquer alvo/g_has_target ser calculado (nao faz sentido mirar um bloco com a arma na
-    // mao; g_has_target fica false esse frame, o que ja e' o comportamento certo pro HUD/R-F-G).
-    if (g_selected == Block::LaserPistol) {
-        try_fire_laser_pistol(ray_o, ray_d, dt);
-        // Sem isso, o "return" abaixo pulava update_item_drops() (coleta por proximidade,
-        // la' embaixo no fim desta funcao) inteiro - com a arma equipada, os drops no chao
-        // simplesmente nunca eram coletados (bug real reportado pelo jogador). Mineracao/
-        // construcao/mira de bloco continuam puladas de proposito (nao faz sentido mirar um
-        // bloco com a arma na mao) - so' a coleta de item precisa continuar rodando.
-        s_pad_aim = {};
-        update_item_drops(dt);
-        return;
-    }
-
-    // Primeiro: tentar mirar um drop (para facilitar coleta visual)
-    {
-        float best_t = std::numeric_limits<float>::infinity();
-        float best_perp2 = 0.0f;
-        for (int i = 0; i < (int)g_drops.size(); ++i) {
-            const ItemDrop& d = g_drops[(size_t)i];
-            Vec3 c = {d.x, d.y, d.z};
-            Vec3 rel = vec3_sub(c, ray_o);
-            float t = vec3_dot(rel, ray_d);
-            if (t < 0.2f || t > ray_max) continue;
-            Vec3 closest = vec3_add(ray_o, vec3_scale(ray_d, t));
-            Vec3 diff = vec3_sub(c, closest);
-            float perp2 = vec3_dot(diff, diff);
-
-            // "hitbox" da mira para o drop (um pouco generoso)
-            if (perp2 <= 0.26f * 0.26f) {
-                // E so considera se o drop nao estiver muito longe do player (alcance real)
-                float dx = d.x - g_player.pos.x;
-                float dz = d.z - g_player.pos.y;
-                float d2 = dx * dx + dz * dz;
-                if (d2 <= (kReach + 1.5f) * (kReach + 1.5f)) {
-                    if (t < best_t || (std::fabs(t - best_t) < 0.15f && perp2 < best_perp2)) {
-                        best_t = t;
-                        best_perp2 = perp2;
-                        g_target_drop = i;
-                    }
-                }
-            }
-        }
-    }
-
-    int last_place_x = -1;
-    int last_place_y = -1;
+// O que o raio viu no caminho: o ponto atingido e a ultima coluna em que caberia um bloco.
+struct RayTrace {
     Vec2 seen{};
     bool saw = false;
+    int place_x = -1, place_y = -1;
+};
 
-    // Caminha pelo raio: em cada coluna nova testa a caixa do objeto; em cada ponto, o solo. O alvo e' a
-    // coluna do ponto atingido - na parede de um buraco, a metade de cima e' da coluna alta e a de baixo e'
-    // da funda.
+static void clear_targets() {
+    g_has_target = g_target_in_range = g_has_place_target = g_place_in_range = g_place_is_stack = false;
+    g_target_drop = -1;
+}
+
+// O drop tem "hitbox" um pouco generosa, e so' vale ao alcance do jogador.
+static void aim_at_drop(const AimRay& ray) {
+    float best_t = std::numeric_limits<float>::infinity();
+    float best_perp2 = 0.0f;
+    for (int i = 0; i < (int)g_drops.size(); ++i) {
+        const ItemDrop& d = g_drops[(size_t)i];
+        Vec3 c = {d.x, d.y, d.z};
+        Vec3 rel = vec3_sub(c, ray.origin);
+        float t = vec3_dot(rel, ray.dir);
+        if (t < 0.2f || t > ray.max) continue;
+        Vec3 closest = vec3_add(ray.origin, vec3_scale(ray.dir, t));
+        Vec3 diff = vec3_sub(c, closest);
+        float perp2 = vec3_dot(diff, diff);
+        if (perp2 > 0.26f * 0.26f) continue;
+
+        float dx = d.x - g_player.pos.x;
+        float dz = d.z - g_player.pos.y;
+        float d2 = dx * dx + dz * dz;
+        if (d2 > (kReach + 1.5f) * (kReach + 1.5f)) continue;
+        if (t < best_t || (std::fabs(t - best_t) < 0.15f && perp2 < best_perp2)) {
+            best_t = t;
+            best_perp2 = perp2;
+            g_target_drop = i;
+        }
+    }
+}
+
+static void set_place_target(int tx, int tz, bool in_range) {
+    g_place_x = tx;
+    g_place_y = tz;
+    g_has_place_target = true;
+    g_place_in_range = in_range;
+}
+
+// Onde colocar para um alvo atingido: nele se for substituivel, em cima se ainda couber na pilha, ou no
+// ultimo substituivel antes dele.
+static void place_where_hit(int tx, int tz, Block top_b, const RayTrace& trace) {
+    const bool top_stackable = !placeable_tile(top_b) && g_world->stack_height_at(tx, tz) < World::kMaxStackExtra;
+    if (placeable_tile(top_b)) {
+        set_place_target(tx, tz, g_target_in_range);
+    } else if (top_stackable) {
+        set_place_target(tx, tz, g_target_in_range);
+        g_place_is_stack = true;
+    } else if (trace.place_x != -1) {
+        set_place_target(trace.place_x, trace.place_y, distance_to_tile(trace.place_x, trace.place_y) <= kReach);
+    }
+}
+
+// Caminha pelo raio: em cada coluna nova testa a caixa do objeto; em cada ponto, o solo. O alvo e' a
+// coluna do ponto atingido - na parede de um buraco, a metade de cima e' da coluna alta e a de baixo e'
+// da funda.
+static RayTrace trace_ray(const AimRay& ray) {
+    RayTrace trace;
     int prev_tx = std::numeric_limits<int>::min();
     int prev_tz = std::numeric_limits<int>::min();
-    for (float t = 0.20f; t <= ray_max; t += 0.05f) {
-        Vec3 p = vec3_add(ray_o, vec3_scale(ray_d, t));
+    for (float t = 0.20f; t <= ray.max; t += 0.05f) {
+        Vec3 p = vec3_add(ray.origin, vec3_scale(ray.dir, t));
         int tx = world_to_tile(p.x);
         int tz = world_to_tile(p.z);
         if (!g_world->in_bounds(tx, tz)) break;
@@ -427,464 +363,391 @@ void update_mining_and_placement(float dt) {
         prev_tx = tx;
         prev_tz = tz;
         if (new_column && placeable_tile(top_b)) {
-            last_place_x = tx;
-            last_place_y = tz;
+            trace.place_x = tx;
+            trace.place_y = tz;
         }
 
         if (!inside_ground(*g_world, p, tx, tz) &&
-            !(new_column && ray_hits_object(*g_world, ray_o, ray_d, ray_max, tx, tz))) continue;
+            !(new_column && ray_hits_object(*g_world, ray.origin, ray.dir, ray.max, tx, tz))) continue;
         Block b = (top_b == Block::Air) ? surface_block_at(*g_world, tx, tz) : top_b;
 
         g_target_x = tx;
         g_target_y = tz;
         g_has_target = true;
-        seen = {p.x, p.z};
-        saw = true;
-
-        float dx = tile_center(g_target_x) - g_player.pos.x;
-        float dz = tile_center(g_target_y) - g_player.pos.y;
-        float dist = std::sqrt(dx * dx + dz * dz);
-        g_target_in_range = (dist <= kReach);
-
-        // Alvo de colocacao: tile atual se substituivel, ou empilhar em cima dele se ja
-        // solido mas com espaco na pilha, ou o ultimo substituivel antes do hit.
-        bool top_stackable = !placeable_tile(top_b) && g_world->stack_height_at(tx, tz) < World::kMaxStackExtra;
-        if (placeable_tile(top_b)) {
-            g_place_x = tx;
-            g_place_y = tz;
-            g_has_place_target = true;
-            g_place_in_range = g_target_in_range;
-        } else if (top_stackable) {
-            g_place_x = tx;
-            g_place_y = tz;
-            g_has_place_target = true;
-            g_place_is_stack = true;
-            g_place_in_range = g_target_in_range;
-        } else if (last_place_x != -1) {
-            g_place_x = last_place_x;
-            g_place_y = last_place_y;
-            g_has_place_target = true;
-            float pdx = tile_center(g_place_x) - g_player.pos.x;
-            float pdz = tile_center(g_place_y) - g_player.pos.y;
-            g_place_in_range = (std::sqrt(pdx * pdx + pdz * pdz) <= kReach);
-        }
+        trace.seen = {p.x, p.z};
+        trace.saw = true;
+        g_target_in_range = (distance_to_tile(tx, tz) <= kReach);
+        place_where_hit(tx, tz, top_b, trace);
 
         if (!g_onboarding.shown_first_mine && is_mineable(b)) {
             show_tip("{usar}", "Segure para minerar", g_onboarding.shown_first_mine);
         }
         break;
     }
+    return trace;
+}
 
-    // Sem hit: mantem selecao apenas no ultimo tile substituivel realmente visto.
-    if (!g_has_target && last_place_x != -1) {
-        g_target_x = last_place_x;
-        g_target_y = last_place_y;
-        g_has_target = true;
-        float dx = tile_center(g_target_x) - g_player.pos.x;
-        float dz = tile_center(g_target_y) - g_player.pos.y;
-        g_target_in_range = (std::sqrt(dx * dx + dz * dz) <= kReach);
+static void target_column(int tx, int tz) {
+    g_target_x = tx;
+    g_target_y = tz;
+    g_has_target = true;
+    g_target_in_range = (distance_to_tile(tx, tz) <= kReach);
+    set_place_target(tx, tz, g_target_in_range);
+}
 
-        g_place_x = g_target_x;
-        g_place_y = g_target_y;
-        g_has_place_target = true;
-        g_place_in_range = g_target_in_range;
-    }
-
-    // Fallback: se nao houver tile de colocacao direto, tenta um adjacente do alvo atual.
-    if (!g_has_place_target && g_has_target) {
-        float best_d2 = std::numeric_limits<float>::infinity();
-        int best_x = -1;
-        int best_y = -1;
-        for (int oz = -1; oz <= 1; ++oz) {
-            for (int ox = -1; ox <= 1; ++ox) {
-                if (ox == 0 && oz == 0) continue;
-                int tx = g_target_x + ox;
-                int tz = g_target_y + oz;
-                if (!g_world->in_bounds(tx, tz)) continue;
-                Block nb = g_world->get(tx, tz);
-                if (!placeable_tile(nb)) continue;
-                float dx = tile_center(tx) - g_player.pos.x;
-                float dz = tile_center(tz) - g_player.pos.y;
-                float d2 = dx * dx + dz * dz;
-                if (d2 < best_d2) {
-                    best_d2 = d2;
-                    best_x = tx;
-                    best_y = tz;
-                }
+// Sem lugar direto para colocar: o vizinho substituivel do alvo mais perto do jogador.
+static void place_beside_target() {
+    float best_d2 = std::numeric_limits<float>::infinity();
+    int best_x = -1;
+    int best_y = -1;
+    for (int oz = -1; oz <= 1; ++oz) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (ox == 0 && oz == 0) continue;
+            int tx = g_target_x + ox;
+            int tz = g_target_y + oz;
+            if (!g_world->in_bounds(tx, tz)) continue;
+            Block nb = g_world->get(tx, tz);
+            if (!placeable_tile(nb)) continue;
+            float dx = tile_center(tx) - g_player.pos.x;
+            float dz = tile_center(tz) - g_player.pos.y;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_x = tx;
+                best_y = tz;
             }
         }
-        if (best_x != -1) {
-            g_place_x = best_x;
-            g_place_y = best_y;
-            g_has_place_target = true;
-            g_place_in_range = (best_d2 <= kReach * kReach);
-        }
     }
+    if (best_x != -1) set_place_target(best_x, best_y, best_d2 <= kReach * kReach);
+}
 
-    if (uses_pad()) aim_without_cursor(seen, saw, dt);
+static void find_targets(const AimRay& ray, float dt) {
+    aim_at_drop(ray);
+    const RayTrace trace = trace_ray(ray);
+    // Sem hit: mantem a selecao no ultimo tile substituivel realmente visto.
+    if (!g_has_target && trace.place_x != -1) target_column(trace.place_x, trace.place_y);
+    if (!g_has_place_target && g_has_target) place_beside_target();
+
+    if (uses_pad()) aim_without_cursor(trace.seen, trace.saw, dt);
     else s_pad_aim = {};
+}
 
-    // Cooldowns (apenas colocacao)
-    if (g_place_cd > 0.0f) g_place_cd -= dt;
+// ============= Minerar =============
+struct MineTarget {
+    bool aimed;         // ha' uma coluna mirada ao alcance
+    int stack;          // blocos empilhados nela: minera-se sempre o topo primeiro
+    Block block;
+};
 
-    // Mining com progresso (segurar). Com o gatilho esquerdo apertado, o direito coloca em vez de minerar.
-    const bool showing = uses_pad() && act_down(Act::Aim);
-    bool mine_input = using_tool() && !showing;
-    bool has_mine_target = g_has_target && g_target_in_range && g_world->in_bounds(g_target_x, g_target_y);
-    int target_stack_h = has_mine_target ? g_world->stack_height_at(g_target_x, g_target_y) : 0;
-    Block mine_block;
-    if (target_stack_h > 0) {
-        // Coluna tem blocos empilhados: sempre minera o topo da pilha primeiro, nunca o
-        // que esta embaixo dela.
-        mine_block = g_world->stack_block_at(g_target_x, g_target_y, target_stack_h - 1);
+static MineTarget mine_target() {
+    const bool aimed = g_has_target && g_target_in_range && g_world->in_bounds(g_target_x, g_target_y);
+    const int stack = aimed ? g_world->stack_height_at(g_target_x, g_target_y) : 0;
+    if (stack > 0) return {aimed, stack, g_world->stack_block_at(g_target_x, g_target_y, stack - 1)};
+    Block block = aimed ? g_world->get(g_target_x, g_target_y) : Block::Air;
+    if (aimed && block == Block::Air) block = surface_block_at(*g_world, g_target_x, g_target_y);
+    return {aimed, stack, block};
+}
+
+static void warn_unbreakable_base(float dt) {
+    static float base_warn_cd = 0.0f;
+    SESSION_STATE(base_warn_cd);
+    base_warn_cd -= dt;
+    if (base_warn_cd <= 0.0f) {
+        ui::avisar("Não dá para quebrar a base.", ui::TipoAviso::Aviso);
+        base_warn_cd = 1.0f;
+    }
+}
+
+static void reset_mining() {
+    g_mine_progress = 0.0f;
+    g_mine_block_x = -1;
+    g_mine_block_y = -1;
+    g_mine_hits = 0;
+    g_mine_hit_timer = 0.0f;
+}
+
+static void face_target() {
+    float dx = tile_center(g_target_x) - g_player.pos.x;
+    float dz = tile_center(g_target_y) - g_player.pos.y;
+    g_player.target_rotation = std::atan2(dx, dz) * (180.0f / kPi);
+    if (g_player.target_rotation < 0.0f) g_player.target_rotation += 360.0f;
+}
+
+static float mine_hit_interval() {
+    float stage = clamp01(g_terraform / 100.0f);
+    float speed_mult = lerp(g_mining_cfg.early_game_speed_mult, g_mining_cfg.late_game_speed_mult, stage);
+    speed_mult = std::max(0.25f, speed_mult);
+    return std::max(g_mining_cfg.hit_interval_min, g_mining_cfg.hit_interval / speed_mult);
+}
+
+struct ChipStyle {
+    float spread, speed_divisor, lift, life;
+    int life_steps;
+    float shade, glow, alpha;
+};
+static constexpr ChipStyle kHitChips{0.42f, 45.0f, 1.2f, 0.22f, 16, 0.85f, 0.15f, 0.95f};
+static constexpr ChipStyle kWorkChips{0.4f, 50.0f, 1.0f, 0.3f, 20, 0.9f, 0.1f, 0.9f};
+
+static void throw_chips(Block block, int count, const ChipStyle& style) {
+    for (int i = 0; i < count; ++i) {
+        Particle p;
+        p.pos.x = tile_center(g_target_x) + (rand() % 100 - 50) / 100.0f * style.spread;
+        p.pos.y = tile_center(g_target_y) + (rand() % 100 - 50) / 100.0f * style.spread;
+        p.vel.x = (rand() % 100 - 50) / style.speed_divisor;
+        p.vel.y = (rand() % 100 - 50) / style.speed_divisor - style.lift;
+        p.life = style.life + (rand() % style.life_steps) / 100.0f;
+        float br, bg, bb, ba;
+        block_color(block, g_target_y, g_world->h, br, bg, bb, ba);
+        p.r = br * style.shade + style.glow;
+        p.g = bg * style.shade + style.glow;
+        p.b = bb * style.shade + style.glow;
+        p.a = style.alpha;
+        g_particles.push_back(p);
+    }
+}
+
+static void strike(Block block, int req_hits) {
+    g_mine_hits = std::min(req_hits, g_mine_hits + 1);
+    g_mine_progress = (float)g_mine_hits / (float)req_hits;
+
+    g_player.mine_anim = std::max(g_player.mine_anim, g_player_visual_cfg.mine_impact_amp);
+    rumble(Rumble::Dig);
+    throw_chips(block, 4, kHitChips);
+}
+
+static void flood_around(void (*flood)(World&, int, int)) {
+    const int nx4[4] = {1, -1, 0, 0}, nz4[4] = {0, 0, 1, -1};
+    flood(*g_world, g_target_x, g_target_y);
+    for (int k = 0; k < 4; ++k)
+        flood(*g_world, g_target_x + nx4[k], g_target_y + nz4[k]);
+}
+
+// Lava se recolhe, nao se cava: baixar a coluna abriria um poco dentro do rio. A rocha fica na mesma
+// cota e a lava em volta escorre de volta.
+static void collect_lava() {
+    g_world->set_ground(g_target_x, g_target_y, Block::Dirt);
+    g_world->set(g_target_x, g_target_y, Block::Dirt);
+    g_surface_dirty = true;
+    float sy = terrain_grid_y(*g_world, 2 * g_target_x, 2 * g_target_y) + drop_spawn_y_for_block(Block::Lava);
+    spawn_item_drop(Block::Lava, tile_center(g_target_x), tile_center(g_target_y), sy);
+    flood_around(lava_flood_from);
+    water_flood_from(*g_world, g_target_x, g_target_y);
+}
+
+// Rompimento de margem: a agua so' entra se `altura < nivel`, entao uma parede escavada ate' a cota
+// exata da agua vizinha nao transbordaria e pareceria defeito. Nesse caso desce 1 unidade a mais.
+static int breached_height(int height) {
+    const int nb4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    int brim = -32768;
+    for (int k = 0; k < 4; ++k) {
+        int tx = g_target_x + nb4[k][0], tz = g_target_y + nb4[k][1];
+        if (!g_world->in_bounds(tx, tz)) continue;
+        if (g_world->get_ground(tx, tz) != Block::Water) continue;
+        int lvl = (int)g_world->height_at(tx, tz);
+        if (lvl > brim) brim = lvl;
+    }
+    if (brim > -32768 && height >= brim) return std::max(0, brim - 1);
+    return height;
+}
+
+// Tira 1 bloco inteiro de altura do terreno (convertido para unidades do heightmap).
+static void dig_ground() {
+    constexpr float kWorldBlockHeight = 1.0f;
+    int dig_units = std::max(1, (int)std::lround(kWorldBlockHeight / std::max(0.01f, kHeightScale)));
+    int16_t h = g_world->height_at(g_target_x, g_target_y);
+    const int nh = breached_height(std::max(0, (int)h - dig_units));
+    g_world->set_height(g_target_x, g_target_y, (int16_t)nh);
+
+    // Mantem material de solo (ground-like) para permitir mineracao sequencial.
+    Block prev_ground = g_world->get_ground(g_target_x, g_target_y);
+    Block next_ground = Block::Dirt;
+    if (prev_ground == Block::Sand) next_ground = Block::Sand;
+    else if (prev_ground == Block::Snow || prev_ground == Block::Ice) next_ground = Block::Ice;
+    g_world->set_ground(g_target_x, g_target_y, next_ground);
+    g_world->set(g_target_x, g_target_y, next_ground);
+
+    // Os 4 vizinhos tambem: o tile cavado podia ja' estar abaixo de uma agua que so' chegou depois.
+    flood_around(water_flood_from);
+    flood_around(lava_flood_from);
+}
+
+// So' o topo da pilha sai; o que estava embaixo aparece sozinho. Modulos nunca empilham.
+static void pop_stack(Block b) {
+    float spawn_y = terrain_support_y(*g_world, (float)g_target_x, (float)g_target_y);
+    g_world->stack_pop(g_target_x, g_target_y);
+    g_surface_dirty = true;
+    Block drop = drop_item_for_block(b);
+    spawn_item_drop(drop, tile_center(g_target_x), tile_center(g_target_y), spawn_y + drop_spawn_y_for_block(b));
+}
+
+static void remove_block(Block b) {
+    if (b == Block::Lava) {
+        collect_lava();         // ja' solta o proprio drop
+    } else if (is_ground_like(b)) {
+        dig_ground();
     } else {
-        mine_block = has_mine_target ? g_world->get(g_target_x, g_target_y) : Block::Air;
-        if (has_mine_target && mine_block == Block::Air) {
-            mine_block = surface_block_at(*g_world, g_target_x, g_target_y);
-        }
+        g_world->set(g_target_x, g_target_y, Block::Air);
     }
 
-    // Feedback ao tentar minerar estrutura da base
-    if (mine_input && has_mine_target && is_base_structure(mine_block)) {
-        static float base_warn_cd = 0.0f;
-        SESSION_STATE(base_warn_cd);
-        base_warn_cd -= dt;
-        if (base_warn_cd <= 0.0f) {
-            ui::avisar("Não dá para quebrar a base.", ui::TipoAviso::Aviso);
-            base_warn_cd = 1.0f;
-        }
+    g_surface_dirty = true;
+
+    if (is_module(b)) {
+        refund_cost(get_module_cost(b));
+        g_modules.erase(std::remove_if(g_modules.begin(), g_modules.end(),
+            [](const Module& m) { return m.x == g_target_x && m.y == g_target_y; }), g_modules.end());
+    } else if (b != Block::Lava) {
+        Block drop = drop_item_for_block(b);
+        float sy = terrain_grid_y(*g_world, 2 * g_target_x, 2 * g_target_y) + drop_spawn_y_for_block(b);
+        spawn_item_drop(drop, tile_center(g_target_x), tile_center(g_target_y), sy);
+    }
+}
+
+static void break_block(const MineTarget& target) {
+    spawn_block_particles(target.block, tile_center(g_target_x), tile_center(g_target_y), g_world->h);
+    rumble(Rumble::Break);
+    if (target.stack > 0) pop_stack(target.block);
+    else remove_block(target.block);
+}
+
+// Um quadro segurando a ferramenta num bloco minerável.
+static void dig_target(const MineTarget& target, float& particle_timer, float dt) {
+    g_player.is_mining = true;
+    g_player.mine_anim = std::max(g_player.mine_anim - dt * 7.5f, 0.0f);
+    face_target();
+
+    if (g_target_x != g_mine_block_x || g_target_y != g_mine_block_y) {
+        reset_mining();
+        g_mine_block_x = g_target_x;
+        g_mine_block_y = g_target_y;
     }
 
-    bool mine_ok = mine_input && has_mine_target && is_mineable(mine_block);
-    if (mine_ok && is_ground_like(mine_block)) {
+    const int req_hits = std::max(1, block_hits_required(target.block));
+    const float hit_interval = mine_hit_interval();
+    g_mine_hit_timer -= dt;
+    if (g_mine_hit_timer <= 0.0f) {
+        g_mine_hit_timer = hit_interval;
+        strike(target.block, req_hits);
+    }
+
+    particle_timer += dt;
+    if (particle_timer >= 0.08f) {
+        particle_timer = 0.0f;
+        if (target.block != Block::Air) throw_chips(target.block, 2, kWorkChips);
+    }
+
+    if (g_mine_hits >= req_hits || g_mine_progress >= 0.999f) {
+        break_block(target);
+        reset_mining();
+        particle_timer = 0.0f;
+    }
+}
+
+// Segurar para minerar. Com o gatilho esquerdo apertado (`showing`), o direito coloca em vez de minerar.
+static void update_mining(bool showing, float dt) {
+    const bool mine_input = using_tool() && !showing;
+    const MineTarget target = mine_target();
+    if (mine_input && target.aimed && is_base_structure(target.block)) warn_unbreakable_base(dt);
+
+    bool mine_ok = mine_input && target.aimed && is_mineable(target.block);
+    if (mine_ok && is_ground_like(target.block)) {
         int16_t h = g_world->height_at(g_target_x, g_target_y);
         if (h <= 0) mine_ok = false; // bedrock local: evita mineracao infinita
     }
     static float mining_particle_timer = 0.0f;
     SESSION_STATE(mining_particle_timer);
     if (mine_ok) {
-        g_player.is_mining = true;
-        g_player.mine_anim = std::max(g_player.mine_anim - dt * 7.5f, 0.0f);
-
-        // Virar na direcao do alvo
-        float dx = tile_center(g_target_x) - g_player.pos.x;
-        float dz = tile_center(g_target_y) - g_player.pos.y;
-        g_player.target_rotation = std::atan2(dx, dz) * (180.0f / kPi);
-        if (g_player.target_rotation < 0.0f) g_player.target_rotation += 360.0f;
-
-        // Se mudou de bloco alvo, resetar progresso/hits.
-        if (g_target_x != g_mine_block_x || g_target_y != g_mine_block_y) {
-            g_mine_block_x = g_target_x;
-            g_mine_block_y = g_target_y;
-            g_mine_progress = 0.0f;
-            g_mine_hits = 0;
-            g_mine_hit_timer = 0.0f;
-        }
-
-        int req_hits = std::max(1, block_hits_required(mine_block));
-        float stage = clamp01(g_terraform / 100.0f);
-        float speed_mult = lerp(g_mining_cfg.early_game_speed_mult, g_mining_cfg.late_game_speed_mult, stage);
-        speed_mult = std::max(0.25f, speed_mult);
-        float hit_interval = std::max(g_mining_cfg.hit_interval_min, g_mining_cfg.hit_interval / speed_mult);
-
-        g_mine_hit_timer -= dt;
-        if (g_mine_hit_timer <= 0.0f) {
-            g_mine_hit_timer = hit_interval;
-            g_mine_hits = std::min(req_hits, g_mine_hits + 1);
-            g_mine_progress = (float)g_mine_hits / (float)req_hits;
-
-            // Impacto visivel por hit.
-            g_player.mine_anim = std::max(g_player.mine_anim, g_player_visual_cfg.mine_impact_amp);
-            rumble(Rumble::Dig);
-            // Beep(880, 1) removed (raylib migration): Win32's Beep() has no raylib
-            // equivalent without loading an actual audio asset/device (InitAudioDevice +
-            // LoadSound), which is out of scope here - the visual feedback above (mine_anim
-            // flash + screen flash) still fires on every hit.
-
-            // Particulas por golpe.
-            for (int i = 0; i < 4; ++i) {
-                Particle p;
-                p.pos.x = tile_center(g_target_x) + (rand() % 100 - 50) / 100.0f * 0.42f;
-                p.pos.y = tile_center(g_target_y) + (rand() % 100 - 50) / 100.0f * 0.42f;
-                p.vel.x = (rand() % 100 - 50) / 45.0f;
-                p.vel.y = (rand() % 100 - 50) / 45.0f - 1.2f;
-                p.life = 0.22f + (rand() % 16) / 100.0f;
-                float br, bg, bb, ba;
-                block_color(mine_block, g_target_y, g_world->h, br, bg, bb, ba);
-                p.r = br * 0.85f + 0.15f;
-                p.g = bg * 0.85f + 0.15f;
-                p.b = bb * 0.85f + 0.15f;
-                p.a = 0.95f;
-                g_particles.push_back(p);
-            }
-        }
-
-        // Particulas de mineracao (feedback visual constante)
-        mining_particle_timer += dt;
-        if (mining_particle_timer >= 0.08f) {
-            mining_particle_timer = 0.0f;
-            if (mine_block != Block::Air) {
-                for (int i = 0; i < 2; ++i) {
-                    Particle p;
-                    p.pos.x = tile_center(g_target_x) + (rand() % 100 - 50) / 100.0f * 0.4f;
-                    p.pos.y = tile_center(g_target_y) + (rand() % 100 - 50) / 100.0f * 0.4f;
-                    p.vel.x = (rand() % 100 - 50) / 50.0f;
-                    p.vel.y = (rand() % 100 - 50) / 50.0f - 1.0f;
-                    p.life = 0.3f + (rand() % 20) / 100.0f;
-                    float br, bg, bb, ba;
-                    block_color(mine_block, g_target_y, g_world->h, br, bg, bb, ba);
-                    p.r = br * 0.9f + 0.1f;
-                    p.g = bg * 0.9f + 0.1f;
-                    p.b = bb * 0.9f + 0.1f;
-                    p.a = 0.9f;
-                    g_particles.push_back(p);
-                }
-            }
-        }
-
-        // Quebrar bloco ao completar progresso
-        if (g_mine_hits >= req_hits || g_mine_progress >= 0.999f) {
-            Block b = mine_block;
-            spawn_block_particles(b, tile_center(g_target_x), tile_center(g_target_y), g_world->h);
-            rumble(Rumble::Break);
-
-            if (target_stack_h > 0) {
-                // Bloco empilhado (torre/parede construida pelo jogador): remove so o topo
-                // da pilha - o que estava embaixo (terreno/objeto original) fica intocado e
-                // e revelado automaticamente assim que stack_height volta a 0. Modulos nunca
-                // empilham (ver colocacao acima), entao nao ha necessidade de checar
-                // is_module aqui.
-                float spawn_y = terrain_support_y(*g_world, (float)g_target_x, (float)g_target_y);
-                g_world->stack_pop(g_target_x, g_target_y);
-                g_surface_dirty = true;
-                Block drop = drop_item_for_block(b);
-                spawn_item_drop(drop, tile_center(g_target_x), tile_center(g_target_y), spawn_y + drop_spawn_y_for_block(b));
-            } else {
-                // Para blocos de terreno, remover 1 bloco "inteiro" em altura de mundo.
-                // Como o heightmap usa kHeightScale, convertemos 1.0 mundo -> unidades do heightmap.
-                if (is_ground_like(b)) {
-                    // LAVA: RECOLHER, nao cavar. Baixar a coluna 4 unidades como qualquer solo
-                    // abriria um poco dentro do rio de lava; o que faz sentido e' tirar a lava e
-                    // deixar a rocha na MESMA cota. E a lava em volta escorre pra ca depois, pelo
-                    // proprio fluxo (lava_flood_from abaixo) - o buraco nao fica seco de graca.
-                    if (b == Block::Lava) {
-                        g_world->set_ground(g_target_x, g_target_y, Block::Dirt);
-                        g_world->set(g_target_x, g_target_y, Block::Dirt);
-                        g_surface_dirty = true;
-                        float sy = terrain_grid_y(*g_world, 2 * g_target_x, 2 * g_target_y) + drop_spawn_y_for_block(b);
-                        spawn_item_drop(Block::Lava, tile_center(g_target_x), tile_center(g_target_y), sy);
-                        // A lava vizinha volta a escorrer pro tile que acabou de esvaziar.
-                        const int nx4[4] = {1, -1, 0, 0}, nz4[4] = {0, 0, 1, -1};
-                        lava_flood_from(*g_world, g_target_x, g_target_y);
-                        for (int k = 0; k < 4; ++k)
-                            lava_flood_from(*g_world, g_target_x + nx4[k], g_target_y + nz4[k]);
-                        water_flood_from(*g_world, g_target_x, g_target_y);
-                    } else {
-                    constexpr float kWorldBlockHeight = 1.0f;
-                    int dig_units = std::max(1, (int)std::lround(kWorldBlockHeight / std::max(0.01f, kHeightScale)));
-                    int16_t h = g_world->height_at(g_target_x, g_target_y);
-                    int nh = std::max(0, (int)h - dig_units);
-
-                    // ---- ROMPIMENTO DE MARGEM ----
-                    // Se a escavacao deixa o tile EXATAMENTE na cota de uma agua vizinha (ou acima
-                    // dela), o enchimento nao acontece: a regra e `altura < nivel`, e uma margem no
-                    // nivel exato da agua nao transborda. Na pratica isso e' o bug relatado - "removi
-                    // a parede que segurava a agua e ela nao escorreu": a parede tinha 1 bloco acima
-                    // da linha d'agua, uma escavacao baixa exatamente 1 bloco (4 unidades de
-                    // heightmap), e o tile parava colado no nivel. Visualmente a parede sumiu e nada
-                    // acontecia; era preciso cavar o MESMO tile de novo, sem nenhuma pista disso.
-                    //
-                    // Medido no cenario controlado (parede no topo 44, agua em 40, poco seco em 32):
-                    //   escavacao 1 -> cota 40, sem agua, poco cheio: 0 tiles
-                    //   escavacao 2 -> rompe, poco cheio: 441 tiles
-                    //
-                    // Agora, quando a escavacao encosta na cota da agua, ela desce 1 unidade a mais e
-                    // rompe. So' se ha agua vizinha - cavar longe de agua nao muda em nada. E' 1/4 de
-                    // bloco extra, e agua no nivel exato da borda transbordar e o comportamento que
-                    // qualquer um espera.
-                    {
-                        const int nb4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-                        int brim = -32768;
-                        for (int k = 0; k < 4; ++k) {
-                            int tx = g_target_x + nb4[k][0], tz = g_target_y + nb4[k][1];
-                            if (!g_world->in_bounds(tx, tz)) continue;
-                            if (g_world->get_ground(tx, tz) != Block::Water) continue;
-                            int lvl = (int)g_world->height_at(tx, tz);
-                            if (lvl > brim) brim = lvl;
-                        }
-                        if (brim > -32768 && nh >= brim) nh = std::max(0, brim - 1);
-                    }
-                    g_world->set_height(g_target_x, g_target_y, (int16_t)nh);
-
-                    // Mantem material de solo (ground-like) para permitir mineracao sequencial.
-                    Block prev_ground = g_world->get_ground(g_target_x, g_target_y);
-                    Block next_ground = Block::Dirt;
-                    if (prev_ground == Block::Sand) next_ground = Block::Sand;
-                    else if (prev_ground == Block::Snow || prev_ground == Block::Ice) next_ground = Block::Ice;
-                    g_world->set_ground(g_target_x, g_target_y, next_ground);
-                    g_world->set(g_target_x, g_target_y, next_ground);
-
-                    // Cavou: se ha agua vizinha acima desta cota, ela comeca a entrar no buraco
-                    // (ver water_flood_from em world.h). Semeia tambem a partir dos 4 vizinhos: sem
-                    // isso, cavar um tile que ja estava abaixo da linha d'agua mas cujo vizinho AGUA
-                    // so' apareceu depois nao disparava nada.
-                    water_flood_from(*g_world, g_target_x, g_target_y);
-                    {
-                        const int nx4[4] = {1, -1, 0, 0}, nz4[4] = {0, 0, 1, -1};
-                        for (int k = 0; k < 4; ++k)
-                            water_flood_from(*g_world, g_target_x + nx4[k], g_target_y + nz4[k]);
-                        // ... e a LAVA tambem escorre pra buracos novos, no ritmo dela (~9x mais
-                        // lento que a agua - ver lava_flood_from em world.h).
-                        lava_flood_from(*g_world, g_target_x, g_target_y);
-                        for (int k = 0; k < 4; ++k)
-                            lava_flood_from(*g_world, g_target_x + nx4[k], g_target_y + nz4[k]);
-                    }
-                    }   // fim do ramo "solo comum" (o ramo da lava esta acima)
-                } else {
-                    g_world->set(g_target_x, g_target_y, Block::Air);
-                }
-
-                g_surface_dirty = true;
-
-                if (is_module(b)) {
-                    refund_cost(get_module_cost(b));
-                    g_modules.erase(std::remove_if(g_modules.begin(), g_modules.end(),
-                        [](const Module& m) { return m.x == g_target_x && m.y == g_target_y; }), g_modules.end());
-                } else if (b != Block::Lava) {
-                    // Lava nao cai aqui: o ramo de recolher acima ja soltou o drop dela. Sem esta
-                    // excecao o jogador ganharia 2 lavas por tile.
-                    Block drop = drop_item_for_block(b);
-                    float sy = terrain_grid_y(*g_world, 2 * g_target_x, 2 * g_target_y) + drop_spawn_y_for_block(b);
-                    spawn_item_drop(drop, tile_center(g_target_x), tile_center(g_target_y), sy);
-                }
-            }
-
-            // Reset apos quebrar
-            g_mine_progress = 0.0f;
-            g_mine_block_x = -1;
-            g_mine_block_y = -1;
-            g_mine_hits = 0;
-            g_mine_hit_timer = 0.0f;
-            mining_particle_timer = 0.0f;
-        }
+        dig_target(target, mining_particle_timer, dt);
     } else {
         g_player.is_mining = false;
         g_player.mine_anim = std::max(g_player.mine_anim - dt * 8.0f, 0.0f);
         mining_particle_timer = 0.0f;
-        g_mine_progress = 0.0f;
-        g_mine_block_x = -1;
-        g_mine_block_y = -1;
-        g_mine_hits = 0;
-        g_mine_hit_timer = 0.0f;
+        reset_mining();
     }
+}
 
-    // Placing
+// ============= Colocar =============
+static void spend_element(float cooldown) {
+    g_inventory[(int)g_selected]--;
+    g_surface_dirty = true;
+    g_place_cd = cooldown;
+}
+
+static constexpr float kPlaceCooldown = 0.12f;
+
+static void place_module(Block cur) {
+    if (!is_unlocked(g_selected)) {
+        ui::avisar("Módulo bloqueado. Colete mais recursos.", ui::TipoAviso::Aviso);
+        return;
+    }
+    // O mesmo preco do menu de construcao; pela mao so' nao ha' fila.
+    CraftCost cost = get_module_cost(g_selected);
+    if (!can_afford(cost)) {
+        ui::avisar("Faltam: " + ui::texto_falta(cost), ui::TipoAviso::Aviso);
+        return;
+    }
+    spend_cost(cost);
+    if (cur == Block::Water) g_world->set_ground(g_place_x, g_place_y, Block::Dirt);
+    g_world->set(g_place_x, g_place_y, g_selected);
+    g_modules.push_back(Module{g_place_x, g_place_y, g_selected, 0.0f});
+    campaign::on_module_built(g_selected);
+    g_surface_dirty = true;
+    g_place_cd = 0.25f;
+
+    if (g_selected == Block::CO2Factory) {
+        ui::avisar("Fábrica de CO₂ ligada. Marte vai esquentar.");
+    } else if (g_selected == Block::TerraformerBeacon) {
+        ui::avisar("Terraformador ligado. Ele precisa da fase Degelo.");
+    }
+}
+
+// Solo nao pode ir para o slot de objeto: get_block_height() da' altura zero a ground-like, e o bloco
+// ficaria invisivel e sem colisao. Mais uma camada de terreno e' a pilha.
+static void place_material(Block cur) {
+    Block gr = g_world->get_ground(g_place_x, g_place_y);
+    bool on_water = (cur == Block::Water || gr == Block::Water);
+    if (is_ground_like(g_selected) && on_water) {
+        // Aterrar agua troca o chao em vez de empilhar sobre o lago.
+        g_world->set_ground(g_place_x, g_place_y, g_selected);
+        if (cur == Block::Water) g_world->set(g_place_x, g_place_y, Block::Air);
+        spend_element(kPlaceCooldown);
+    } else if (is_ground_like(g_selected)) {
+        // Debita so' se a pilha aceitou: kMaxStackExtra e' um teto real.
+        if (g_world->stack_push(g_place_x, g_place_y, g_selected)) spend_element(kPlaceCooldown);
+        else ui::avisar("Não dá para empilhar mais.", ui::TipoAviso::Aviso);
+    } else {
+        // O chao por baixo tambem deixa de ser agua, senao o jogador "nadaria" em cima do bloco.
+        if (cur == Block::Water) g_world->set_ground(g_place_x, g_place_y, Block::Dirt);
+        g_world->set(g_place_x, g_place_y, g_selected);
+        spend_element(kPlaceCooldown);
+    }
+}
+
+static void place_on_target() {
+    const Block cur = g_world->get(g_place_x, g_place_y);
+    if (placeable_tile_for_place(cur)) {
+        if (overlaps_player(g_place_x, g_place_y)) return;
+        if (is_module(g_selected)) place_module(cur);
+        else if (g_inventory[(int)g_selected] > 0) place_material(cur);
+    } else if (g_place_is_stack && !is_module(g_selected) && g_inventory[(int)g_selected] > 0) {
+        if (!overlaps_player(g_place_x, g_place_y) && g_world->stack_push(g_place_x, g_place_y, g_selected))
+            spend_element(kPlaceCooldown);
+    }
+}
+
+static void update_placement(bool showing, float dt) {
     const bool place_input = wants_to_place(showing, dt), place_ready = g_place_cd <= 0.0f;
     if (place_input && !s_pad_aim.refusal.empty()) {
         rumble(Rumble::Denied);                 // o motivo esta' escrito ao lado do bloco
     } else if (place_input && g_has_place_target && g_place_in_range && g_place_cd <= 0.0f) {
-        Block cur = g_world->get(g_place_x, g_place_y);
-        if (placeable_tile_for_place(cur)) {
-            if (!overlaps_player(g_place_x, g_place_y)) {
-                if (is_module(g_selected)) {
-                    // Check if module is unlocked first
-                    if (!is_unlocked(g_selected)) {
-                        ui::avisar("Módulo bloqueado. Colete mais recursos.", ui::TipoAviso::Aviso);
-                    } else {
-                        // Antes usava module_cost() (custos ~10x mais baratos que o menu de
-                        // construcao, ex. Painel Solar ferro 3/pedra 2 vs o real 30/10) - um
-                        // exploit real, ja que colocar direto pelo hotbar saia muito mais
-                        // barato que usar o menu. Agora cobra o mesmo preco real dos dois
-                        // jeitos; so continua sem fila/tempo de construcao (conveniencia, nao
-                        // o bug).
-                        CraftCost cost = get_module_cost(g_selected);
-                        if (can_afford(cost)) {
-                            spend_cost(cost);
-                            if (cur == Block::Water) g_world->set_ground(g_place_x, g_place_y, Block::Dirt);
-                            g_world->set(g_place_x, g_place_y, g_selected);
-                            g_modules.push_back(Module{g_place_x, g_place_y, g_selected, 0.0f});
-                            campaign::on_module_built(g_selected);
-                            g_surface_dirty = true;
-                            g_place_cd = 0.25f;
-
-                            // Special messages for certain modules
-                            if (g_selected == Block::CO2Factory) {
-                                ui::avisar("Fábrica de CO₂ ligada. Marte vai esquentar.");
-                            } else if (g_selected == Block::TerraformerBeacon) {
-                                ui::avisar("Terraformador ligado. Ele precisa da fase Degelo.");
-                            }
-                        } else {
-                            ui::avisar("Faltam: " + ui::texto_falta(cost), ui::TipoAviso::Aviso);
-                        }
-                    }
-                } else if (g_inventory[(int)g_selected] > 0) {
-                    // BLOCO DE SOLO (Terra/Pedra/Areia/Grama/Neve/Gelo) NAO cabe na slot de OBJETO.
-                    // get_block_height() testa is_ground_like ANTES de tudo e devolve altura ZERO,
-                    // entao "world.set(tile, Terra)" gravava um objeto de altura 0: invisivel, sem
-                    // colisao - e o item era debitado do inventario do mesmo jeito. Era exatamente o
-                    // bug relatado ("a quantidade de blocos e' zerada e nao consigo construir"), e so'
-                    // com solo: Madeira/Metal/Carvao nao sao ground-like, ganham altura 1.0 e
-                    // apareciam normalmente.
-                    //
-                    // A slot certa pra "mais uma camada de terreno" e' a PILHA - altura fixa 1.0 em
-                    // render E colisao, o mesmo caminho que constroi torres e muros. A MIRA ja
-                    // classificava terreno solido como empilhamento, mas a ACAO redecidia pela slot de
-                    // objeto (que em terreno natural e' Air) e discordava dela; por isso o ramo de
-                    // empilhamento logo abaixo praticamente nunca rodava.
-                    Block gr = g_world->get_ground(g_place_x, g_place_y);
-                    bool on_water = (cur == Block::Water || gr == Block::Water);
-                    if (is_ground_like(g_selected) && on_water) {
-                        // Aterrar agua com solo: troca o CHAO pelo material escolhido em vez de
-                        // empilhar em cima da agua (o que deixaria um bloco sobre o lago). set_ground
-                        // fixo em Dirt, como era antes, aterraria areia como terra.
-                        g_world->set_ground(g_place_x, g_place_y, g_selected);
-                        if (cur == Block::Water) g_world->set(g_place_x, g_place_y, Block::Air);
-                        g_inventory[(int)g_selected]--;
-                        g_surface_dirty = true;
-                        g_place_cd = 0.12f;
-                    } else if (is_ground_like(g_selected)) {
-                        // Debita SO' se a pilha aceitou: kMaxStackExtra e' um teto real e gastar o
-                        // item numa recusa e' a mesma falha que este bloco esta consertando.
-                        if (g_world->stack_push(g_place_x, g_place_y, g_selected)) {
-                            g_inventory[(int)g_selected]--;
-                            g_surface_dirty = true;
-                            g_place_cd = 0.12f;
-                        } else {
-                            ui::avisar("Não dá para empilhar mais.", ui::TipoAviso::Aviso);
-                        }
-                    } else {
-                        g_inventory[(int)g_selected]--;
-                        // Preencher agua com um bloco solido tem que atualizar o "chao" por baixo
-                        // tambem (nao so o objeto) - senao surface_block_at/stack_top_block_at
-                        // continuam enxergando Agua ali (ground array nunca mudou) e o jogador
-                        // ficaria "nadando" em cima de um bloco solido que acabou de preencher o lago.
-                        if (cur == Block::Water) g_world->set_ground(g_place_x, g_place_y, Block::Dirt);
-                        g_world->set(g_place_x, g_place_y, g_selected);
-                        g_surface_dirty = true;
-                        g_place_cd = 0.12f;
-                    }
-                }
-            }
-        } else if (g_place_is_stack && !is_module(g_selected) && g_inventory[(int)g_selected] > 0) {
-            // Empilhamento: alvo ja e solido (recusado por placeable_tile_for_place acima),
-            // mas a coluna ainda tem espaco na pilha - empilha em cima em vez de recusar.
-            // Modulos ficam de fora de proposito (nao empilham nesta v1).
-            if (!overlaps_player(g_place_x, g_place_y) && g_world->stack_push(g_place_x, g_place_y, g_selected)) {
-                g_inventory[(int)g_selected]--;
-                g_surface_dirty = true;
-                g_place_cd = 0.12f;
-            }
-        }
+        place_on_target();
     }
     if (place_ready && g_place_cd > 0.0f) {     // so' o que foi posto de verdade arma o intervalo
         const SoundFrom here((float)g_place_x, (float)g_place_y);
         play_world_sound(WorldSound::Build);
     }
+}
 
-    // Atualizar drops e coletar por proximidade
-    update_item_drops(dt);
-
-    // Update particles
+static void update_particles(float dt) {
     for (auto& p : g_particles) {
         p.vel.y += 15.0f * dt;
         p.pos.x += p.vel.x * dt;
@@ -893,4 +756,39 @@ void update_mining_and_placement(float dt) {
     }
     g_particles.erase(std::remove_if(g_particles.begin(), g_particles.end(),
         [](const Particle& p) { return p.life <= 0.0f; }), g_particles.end());
+}
+
+void update_mining_and_placement(float dt) {
+    // Ao volante nao ha' ferramenta nem mira; o que estiver no chao ainda e' recolhido.
+    if (rover::driving()) {
+        clear_targets();
+        s_pad_aim = {};
+        update_item_drops(dt);
+        return;
+    }
+
+    // Atualizar camera antes do targeting, para a mira (+) do centro bater com o raycast.
+    update_camera_for_frame();
+    clear_targets();
+
+    // A mira (+) segue o mouse (com controle, o centro da tela); o raycast parte da camera nessa direcao.
+    const AimRay ray{g_camera.position, aim_ray(), std::clamp(g_camera.effective_distance + kReach + 3.0f, 8.0f, 55.0f)};
+
+    // Com a arma na mao nao ha' alvo de bloco, mas os drops continuam sendo recolhidos.
+    if (g_selected == Block::LaserPistol) {
+        try_fire_laser_pistol(ray.origin, ray.dir, dt);
+        s_pad_aim = {};
+        update_item_drops(dt);
+        return;
+    }
+
+    find_targets(ray, dt);
+    if (g_place_cd > 0.0f) g_place_cd -= dt;
+
+    const bool showing = uses_pad() && act_down(Act::Aim);
+    update_mining(showing, dt);
+    update_placement(showing, dt);
+
+    update_item_drops(dt);
+    update_particles(dt);
 }

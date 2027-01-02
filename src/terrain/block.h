@@ -64,6 +64,7 @@ private:
 struct Ground {
     std::vector<GroundVertex> vertices;         // grade linha a linha em z, depois a saia
     float low = 0.0f, high = 0.0f;
+    float steep_x = 0.0f, steep_z = 0.0f;       // a maior subida por metro em cada eixo
 };
 Ground build_fine_ground(const Region& region);
 Ground build_far_ground(const Region& region);

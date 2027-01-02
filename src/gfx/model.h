@@ -28,12 +28,14 @@ struct ModelVertex {
 struct ModelData {
     struct Level {
         std::vector<ModelVertex> vertices;
-        std::vector<uint32_t> indices;
-    };
+        std::vector<uint32_t> indices;    };
     anim::Skeleton skeleton;
     std::vector<Level> levels;              // lod0, lod1...
 };
 bool read_model(const std::string& path, ModelData& out, std::string& error);
+// Peça fechada nunca mostra o avesso, e a placa pode pular as faces de trás dela; folha solta (alça, aba) mostra.
+// Passa os triângulos das fechadas para o começo e devolve quantos índices são.
+int closed_parts_first(const std::vector<ModelVertex>& vertices, std::vector<uint32_t>& indices);
 
 // O que muda de um quadro para o outro na aparência.
 struct ModelLook {
@@ -57,7 +59,7 @@ public:
 private:
     struct Level {
         unsigned vertex_array = 0, buffers[2] = {};
-        int index_count = 0;
+        int index_count = 0, closed = 0;    // `closed`: índices, do começo, que são de peças fechadas
     };
     anim::Skeleton m_skeleton;
     std::vector<Level> m_levels;

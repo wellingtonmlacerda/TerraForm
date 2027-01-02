@@ -35,6 +35,7 @@ constexpr int kInFlight = 8, kInFlightLoading = 96;
 
 struct Cell {
     float low = 0.0f, high = 0.0f;
+    float steep_x = 0.0f, steep_z = 0.0f;   // a maior subida por metro em cada eixo
     int slot = -1;                          // na malha de perto
     std::vector<LavaPoint> lava;
     unsigned water_array = 0, water_buffer = 0;
@@ -105,7 +106,7 @@ private:
     void accept(Result& result, Vec2 eye);
     void write_maps(int block, const Maps& maps);
     void flush_staging();
-    void select(const float (&copy)[4]);
+    void select(const float (&copy)[4], bool shadow);
     void draw_lava();
     void draw_ground(const Program& program, bool shadow);
     void draw_water(const Program& program);
@@ -380,6 +381,8 @@ void Renderer::accept(Result& result, Vec2 eye) {
     upload(m_buffers[1], result.block, result.far_ground);
     cell.low = result.far_ground.low;
     cell.high = result.far_ground.high;
+    cell.steep_x = result.far_ground.steep_x;
+    cell.steep_z = result.far_ground.steep_z;
     if (result.has_detail) {
         if (cell.slot < 0) {
             cell.slot = free_slot(eye);
@@ -391,6 +394,8 @@ void Renderer::accept(Result& result, Vec2 eye) {
         m_plants.set(result.block, std::move(result.plants), m_now);
         cell.low = std::min(cell.low, result.fine_ground.low);
         cell.high = std::max(cell.high, result.fine_ground.high);
+        cell.steep_x = std::max(cell.steep_x, result.fine_ground.steep_x);
+        cell.steep_z = std::max(cell.steep_z, result.fine_ground.steep_z);
     }
     if (!cell.lava.empty() || !result.lava.empty()) m_smoking.reset();
     if (cell.lava.empty() != result.lava.empty()) {
@@ -472,8 +477,15 @@ int Renderer::level_of(float away, bool has_detail) const {
     return level;
 }
 
-void Renderer::select(const float (&copy)[4]) {
+// Só um trecho que sobe mais depressa que o raio do sol faz sombra no solo: a planície inteira fica de fora.
+bool casts_shadow(const Cell& cell, Vector3 light) {
+    constexpr float kSlack = 0.95f;             // o deslize entre dois níveis inclina a malha um pouco
+    return cell.steep_x*std::fabs(light.x) + cell.steep_z*std::fabs(light.z) > kSlack*light.y;
+}
+
+void Renderer::select(const float (&copy)[4], bool shadow) {
     constexpr int kGroup = kRowBlocks;          // descarta de 256 em 256 m antes de olhar bloco a bloco
+    const Vector3 light = gfx::light_direction();
     for (Batch& batch : m_batches) batch.runs.clear();
     const int columns = m_schedule.columns(), rows = m_schedule.rows();
     for (int gz = 0; gz < rows; gz += kGroup) {
@@ -490,7 +502,7 @@ void Renderer::select(const float (&copy)[4]) {
                     const Cell& cell = m_cells[(size_t)index];
                     const float x = ((float)bx + 0.5f)*(float)kBlockTiles*copy[0] + copy[2], z = ((float)bz + 0.5f)*(float)kBlockTiles*copy[1] + copy[3];
                     const float rise = 0.5f*(cell.high - cell.low);
-                    if (!gfx::visible({x, cell.low + rise, z}, std::sqrt(512.0f + rise*rise))) {
+                    if ((shadow && !casts_shadow(cell, light)) || !gfx::visible({x, cell.low + rise, z}, std::sqrt(512.0f + rise*rise))) {
                         last_level = -1;
                         continue;
                     }
@@ -547,7 +559,7 @@ void Renderer::draw_ground(const Program& program, bool shadow) {
         glUniform4fv(program.patches, vegetation::kMaxPatches, &growth.patches[0].x);
     }
     each_copy(program, [&](const float (&copy)[4]) {
-        select(copy);
+        select(copy, shadow);
         for (int level = 0; level < kLevels; ++level) {
             Batch& batch = m_batches[level];
             if (batch.runs.empty()) continue;

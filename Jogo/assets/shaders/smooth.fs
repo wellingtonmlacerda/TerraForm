@@ -1,31 +1,14 @@
 #version 330
-// Última passada, já na resolução da janela: antisserrilhado (FXAA 3.11, de Timothy Lottes) e, quando a cena
-// é menor que a janela, ampliação que mantém o contorno nítido.
+// Antisserrilhado (FXAA 3.11, de Timothy Lottes), na resolução da cena.
 
 in vec2 uv;
 out vec4 finalColor;
 uniform sampler2D imageMap;     // luminância no alfa
-uniform float uEnlarge;         // 1 quando a cena é menor que a janela
 
 const int STEPS = 9;
 const float STEP[9] = float[9](1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 4.0, 8.0);
 
-// Ampliação cúbica (Catmull-Rom) em 5 leituras, sem passar dos vizinhos: nítida e sem halo.
-vec3 enlarged(vec2 at)
-{
-    vec2 size = vec2(textureSize(imageMap, 0)), p = at*size, c = floor(p - 0.5) + 0.5, f = p - c;
-    vec2 w0 = f*(-0.5 + f*(1.0 - 0.5*f)), w1 = 1.0 + f*f*(-2.5 + 1.5*f);
-    vec2 w2 = f*(0.5 + f*(2.0 - 1.5*f)), w3 = f*f*(-0.5 + 0.5*f), w12 = w1 + w2;
-    vec2 mid = (c + w2/w12)/size, low = (c - 1.0)/size, high = (c + 2.0)/size;
-    vec3 m = textureLod(imageMap, mid, 0.0).rgb;
-    vec3 l = textureLod(imageMap, vec2(low.x, mid.y), 0.0).rgb, r = textureLod(imageMap, vec2(high.x, mid.y), 0.0).rgb;
-    vec3 d = textureLod(imageMap, vec2(mid.x, low.y), 0.0).rgb, u = textureLod(imageMap, vec2(mid.x, high.y), 0.0).rgb;
-    float wl = w0.x*w12.y, wr = w3.x*w12.y, wd = w12.x*w0.y, wu = w12.x*w3.y, wm = w12.x*w12.y;
-    vec3 sharp = (m*wm + l*wl + r*wr + d*wd + u*wu)/(wm + wl + wr + wd + wu);
-    return clamp(sharp, min(m, min(min(l, r), min(d, u))), max(m, max(max(l, r), max(d, u))));
-}
-
-vec3 picture(vec2 at) { return uEnlarge > 0.0 ? enlarged(at) : textureLod(imageMap, at, 0.0).rgb; }
+vec3 picture(vec2 at) { return textureLod(imageMap, at, 0.0).rgb; }
 
 float luma(vec2 at) { return textureLod(imageMap, at, 0.0).a; }
 

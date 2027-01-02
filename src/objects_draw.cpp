@@ -21,25 +21,30 @@ namespace {
 constexpr int kCellTiles = 32;
 
 struct ObjectTile {
-    int tx, tz, distance2;
+    int tx, tz;
     float ground;
     Block object;               // Air: so' a pilha
     int stack;
 };
-std::vector<ObjectTile> s_tiles;        // agrupados por quadrado
 
 struct Cell {
-    int x, z;
-    size_t first, last;         // em s_tiles
-    uint64_t content;           // muda quando algum bloco do quadrado muda
-    float low, high;            // alturas entre as quais cabe tudo
+    int x = -1, z = -1;
+    std::vector<ObjectTile> tiles;
+    uint64_t content = 0;       // muda quando algum bloco do quadrado muda
+    float low = 0.0f, high = 0.0f;      // alturas entre as quais cabe tudo
+    gfx::ShadowCache shadow;
 };
-std::vector<Cell> s_cells;
-int s_radius2 = 0;
-
 // Folga para o maior raio de visao: dois quadrados visiveis nunca disputam a mesma gaveta.
 constexpr int kCacheSide = 24;
-gfx::ShadowCache s_shadows[kCacheSide*kCacheSide];
+Cell s_cells[kCacheSide*kCacheSide];
+std::vector<Cell*> s_near;              // os que tem o que desenhar, ao alcance
+int s_center_x = 0, s_center_z = 0, s_radius2 = 0;
+
+// Procurar em todas as colunas ao alcance custava 1 ms por quadro. Junto do jogador o quadrado e' relido sempre; os
+// outros, um de cada kTurns por quadro: o que muda la' longe aparece em ate' 8 quadros.
+constexpr int kAlwaysRead = 1, kTurns = 8;
+unsigned s_turn = 0;
+unsigned long long s_world = 0;         // World::identity do que esta' guardado
 
 // Movel e' colisao invisivel (quem o desenha e' base_interior.cpp) e modulo tem modelo proprio
 // (module_models.cpp).
@@ -133,10 +138,10 @@ void draw_stack(const ObjectTile& o, gfx::Pass pass, float occluder) {
 
 void draw_tiles(const Cell& cell, gfx::Pass pass) {
     rlSetTexture(g_tex_atlas);
-    for (size_t i = cell.first; i < cell.last; ++i) {
-        const ObjectTile& o = s_tiles[i];
+    for (const ObjectTile& o : cell.tiles) {
         const float half = 0.5f*(float)(o.stack + 1);
-        if (pass != gfx::Pass::Shadow && o.distance2 > s_radius2) continue;
+        const int dx = o.tx - s_center_x, dz = o.tz - s_center_z;
+        if (pass != gfx::Pass::Shadow && dx*dx + dz*dz > s_radius2) continue;
         if (!gfx::visible({(float)o.tx, o.ground + half, (float)o.tz}, half + 0.8f)) continue;
         const float occluder = camera_occluder_alpha_for_tile(o.tx, o.tz);
         if (drawn_here(o.object)) draw_object(o, pass, occluder);
@@ -145,54 +150,72 @@ void draw_tiles(const Cell& cell, gfx::Pass pass) {
     scrap_mesh_flush();
 }
 
+void read_cell(Cell& cell, int cx, int cz) {
+    cell.x = cx;
+    cell.z = cz;
+    cell.tiles.clear();
+    cell.content = 0;
+    cell.low = 1e9f;
+    cell.high = -1e9f;
+    auto mix = [&cell](uint64_t value) { cell.content = (cell.content ^ value)*0x100000001B3ull; };
+    mix(((uint64_t)cx << 32) | (uint64_t)cz);
+    // O quadrado entra inteiro, mesmo com a borda alem do raio: assim andar nao muda o conteudo.
+    for (int tz = cz*kCellTiles; tz < std::min(g_world->h, (cz + 1)*kCellTiles); ++tz) {
+        for (int tx = cx*kCellTiles; tx < std::min(g_world->w, (cx + 1)*kCellTiles); ++tx) {
+            const Block object = object_block_at(*g_world, tx, tz);
+            const int stack = g_world->stack_height_at(tx, tz);
+            if (!drawn_here(object) && stack <= 0) continue;
+            const int height = g_world->height_at(tx, tz);
+            // Bloco de água boia na superfície; o resto assenta no solo.
+            float ground = 0.0f;
+            if (object != Block::Water || !terrain_water_level(*g_world, (float)tx, (float)tz, ground))
+                ground = terrain_grid_y(*g_world, 2*tx, 2*tz);
+            cell.tiles.push_back({tx, tz, ground, object, stack});
+            cell.low = std::min(cell.low, ground);
+            cell.high = std::max(cell.high, ground + (float)stack + 1.5f);
+            mix(((uint64_t)(uint16_t)height << 32) | ((uint64_t)object << 16) | (uint64_t)((tz - cz*kCellTiles)*kCellTiles + tx - cx*kCellTiles));
+            mix((uint64_t)std::llround(ground*1000.0f));
+            for (int layer = 0; layer < stack; ++layer) mix((uint64_t)g_world->stack_block_at(tx, tz, layer) + 1);
+        }
+    }
+}
+
 }  // namespace
 
 void objects_collect(int center_x, int center_z, int radius) {
-    s_tiles.clear();
-    s_cells.clear();
+    s_near.clear();
     if (g_tex_atlas == 0) return;
+    if (s_world != g_world->identity.number) {
+        s_world = g_world->identity.number;
+        for (Cell& cell : s_cells) cell.x = -1;
+    }
+    ++s_turn;
     const int x0 = std::max(0, center_x - radius), x1 = std::min(g_world->w - 1, center_x + radius);
     const int z0 = std::max(0, center_z - radius), z1 = std::min(g_world->h - 1, center_z + radius);
     for (int cz = z0/kCellTiles; cz <= z1/kCellTiles; ++cz) {
         for (int cx = x0/kCellTiles; cx <= x1/kCellTiles; ++cx) {
-            Cell cell{cx, cz, s_tiles.size(), 0, 0, 1e9f, -1e9f};
-            auto mix = [&cell](uint64_t value) { cell.content = (cell.content ^ value)*0x100000001B3ull; };
-            mix(((uint64_t)cx << 32) | (uint64_t)cz);
-            // O quadrado entra inteiro, mesmo com a borda alem do raio: assim andar nao muda o conteudo.
-            for (int tz = cz*kCellTiles; tz < std::min(g_world->h, (cz + 1)*kCellTiles); ++tz) {
-                for (int tx = cx*kCellTiles; tx < std::min(g_world->w, (cx + 1)*kCellTiles); ++tx) {
-                    const Block object = object_block_at(*g_world, tx, tz);
-                    const int stack = g_world->stack_height_at(tx, tz);
-                    if (!drawn_here(object) && stack <= 0) continue;
-                    const int dx = tx - center_x, dz = tz - center_z, height = g_world->height_at(tx, tz);
-                    // Bloco de água boia na superfície; o resto assenta no solo.
-                    float ground = 0.0f;
-                    if (object != Block::Water || !terrain_water_level(*g_world, (float)tx, (float)tz, ground))
-                        ground = terrain_grid_y(*g_world, 2*tx, 2*tz);
-                    s_tiles.push_back({tx, tz, dx*dx + dz*dz, ground, object, stack});
-                    cell.low = std::min(cell.low, ground);
-                    cell.high = std::max(cell.high, ground + (float)stack + 1.5f);
-                    mix(((uint64_t)(uint16_t)height << 32) | ((uint64_t)object << 16) | (uint64_t)((tz - cz*kCellTiles)*kCellTiles + tx - cx*kCellTiles));
-                    mix((uint64_t)std::llround(ground*1000.0f));
-                    for (int layer = 0; layer < stack; ++layer) mix((uint64_t)g_world->stack_block_at(tx, tz, layer) + 1);
-                }
-            }
-            cell.last = s_tiles.size();
-            if (cell.last > cell.first) s_cells.push_back(cell);
+            const int drawer = (cz % kCacheSide)*kCacheSide + cx % kCacheSide;
+            Cell& cell = s_cells[drawer];
+            const bool close = std::max(std::abs(cx - center_x/kCellTiles), std::abs(cz - center_z/kCellTiles)) <= kAlwaysRead;
+            if (close || cell.x != cx || cell.z != cz || (s_turn + (unsigned)drawer) % kTurns == 0) read_cell(cell, cx, cz);
+            if (!cell.tiles.empty()) s_near.push_back(&cell);
         }
     }
+    s_center_x = center_x;
+    s_center_z = center_z;
     s_radius2 = radius*radius;
 }
 
 void objects_draw(gfx::Pass pass) {
-    for (const Cell& cell : s_cells) {
+    for (Cell* const near_cell : s_near) {
+        Cell& cell = *near_cell;
         // Antes de tudo, tambem para nao gravar a sombra de quem a cascata nem alcanca: subindo de
         // jetpack entram dezenas de quadrados distantes de uma vez.
         const float side = (float)kCellTiles, half_height = 0.5f*(cell.high - cell.low);
         const Vector3 center{((float)cell.x + 0.5f)*side - 0.5f, cell.low + half_height, ((float)cell.z + 0.5f)*side - 0.5f};
         if (!gfx::visible(center, std::sqrt(0.5f*side*side + half_height*half_height) + 0.5f)) continue;
         if (pass == gfx::Pass::Shadow)
-            s_shadows[(cell.z % kCacheSide)*kCacheSide + cell.x % kCacheSide].draw(cell.content, [&cell] { draw_tiles(cell, gfx::Pass::Shadow); });
+            cell.shadow.draw(cell.content, [&cell] { draw_tiles(cell, gfx::Pass::Shadow); });
         else
             draw_tiles(cell, pass);
     }

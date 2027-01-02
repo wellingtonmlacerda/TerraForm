@@ -55,36 +55,47 @@ float fold(vec3 p, float seed)
 }
 
 // Altura do micro-relevo, em metros. `slack`: 1 = pano folgado, que amassa; 0 = lona esticada.
+// Cada ruído são oito sorteios, e esta conta se repete três vezes por pixel: o que já sumiu na distância nem é feito.
 float relief(int mat, vec3 p, vec3 n, float wear, float slack, float px)
 {
     float h = 0.0;
     if (mat == MAT_FABRIC)
     {
-        h += slack*(0.0034*fold(p, 0.0) + 0.0018*fold(p*1.9, 5.3)*still_visible(0.014, px));
-        h += 0.00030*value_noise(p*150.0)*still_visible(0.0066, px);
-        h += 0.00013*weave(dominant_plane(p, n)*620.0)*still_visible(0.0016, px);
+        float small = still_visible(0.014, px), fibre = still_visible(0.0066, px), yarn = still_visible(0.0016, px);
+        if (slack > 0.0) h += slack*0.0034*fold(p, 0.0);
+        if (slack*small > 0.0) h += slack*0.0018*fold(p*1.9, 5.3)*small;
+        if (fibre > 0.0) h += 0.00030*value_noise(p*150.0)*fibre;
+        if (yarn > 0.0) h += 0.00013*weave(dominant_plane(p, n)*620.0)*yarn;
     }
     else if (mat == MAT_HARD)
     {
+        float scratch = wear*still_visible(0.004, px);
         h += 0.00010*value_noise(p*95.0);
-        h -= 0.00016*wear*smoothstep(0.62, 0.8, value_noise(p*vec3(520.0, 60.0, 520.0)))*still_visible(0.004, px);
+        if (scratch > 0.0) h -= 0.00016*scratch*smoothstep(0.62, 0.8, value_noise(p*vec3(520.0, 60.0, 520.0)));
     }
     else if (mat == MAT_METAL)
     {
-        h += 0.00006*value_noise(p*vec3(900.0, 45.0, 900.0))*still_visible(0.0011, px);
+        float brushed = still_visible(0.0011, px);
         h += 0.00012*value_noise(p*70.0);
+        if (brushed > 0.0) h += 0.00006*value_noise(p*vec3(900.0, 45.0, 900.0))*brushed;
     }
     else if (mat == MAT_RUBBER)
     {
-        h += 0.00022*value_noise(p*420.0)*still_visible(0.0024, px) + 0.0003*value_noise(p*60.0);
+        float pore = still_visible(0.0024, px);
+        h += 0.0003*value_noise(p*60.0);
+        if (pore > 0.0) h += 0.00022*value_noise(p*420.0)*pore;
     }
     else if (mat == MAT_CHITIN)
     {
-        h += 0.0009*value_noise(p*vec3(60.0, 28.0, 60.0)) + 0.00025*value_noise(p*320.0)*still_visible(0.003, px);
+        float pore = still_visible(0.003, px);
+        h += 0.0009*value_noise(p*vec3(60.0, 28.0, 60.0));
+        if (pore > 0.0) h += 0.00025*value_noise(p*320.0)*pore;
     }
     else if (mat == MAT_FLESH)
     {
-        h += 0.0012*value_noise(p*85.0) + 0.0004*value_noise(p*240.0)*still_visible(0.0042, px);
+        float pore = still_visible(0.0042, px);
+        h += 0.0012*value_noise(p*85.0);
+        if (pore > 0.0) h += 0.0004*value_noise(p*240.0)*pore;
     }
     else if (mat == MAT_BONE)
     {
@@ -117,9 +128,10 @@ vec3 bump(vec3 n, vec3 dx, vec3 dy, float h0, float hx, float hy)
 // achá-la, sem mapa de curvatura.
 float edge_wear(vec3 bind, PixelStep pixel)
 {
-    float turn = pixel.turn/max(pixel.size, 1e-5);           // radianos por metro
+    float corner = smoothstep(120.0, 420.0, pixel.turn/max(pixel.size, 1e-5));          // radianos por metro
+    if (corner <= 0.0) return 0.0;
     float chips = value_noise(bind*160.0)*0.6 + value_noise(bind*47.0)*0.6;
-    return smoothstep(120.0, 420.0, turn)*smoothstep(0.42, 0.78, chips);
+    return corner*smoothstep(0.42, 0.78, chips);
 }
 
 Surface character_surface(int mat, vec3 base, float ao, float wear, PixelStep pixel, vec3 n, vec3 bind, vec3 bindNormal)

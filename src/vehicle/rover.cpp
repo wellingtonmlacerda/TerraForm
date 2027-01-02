@@ -338,13 +338,8 @@ float grip_of(Block ground) {
     }
 }
 
-// Antes de cada passo de 1/60 s.
-void before_step(World& world) {
-    Rover& r = s_rover;
-    if (!physics::alive(r.body) || !physics::awake(r.body)) return;
-    const Vec3 velocity = physics::velocity(r.body);
-
-    // Batida: velocidade que sumiu num passo so', descontada a gravidade.
+// Batida: velocidade que sumiu num passo so', descontada a gravidade.
+void feel_crash(Rover& r, Vec3 velocity) {
     const Vec3 jolt = vec3_sub(vec3_sub(velocity, r.last_velocity), {0.0f, -physics::kGravity*physics::kStep, 0.0f});
     constexpr float kHarmless = 2.2f, kPerSpeed = 4.0f;
     constexpr int kSettle = 90;
@@ -355,6 +350,61 @@ void before_step(World& world) {
         damage((hit - kHarmless)*kPerSpeed);
     }
     r.last_velocity = velocity;
+}
+
+// Volante e pedais. `along` = velocidade para a frente; `fast`, o modulo dela.
+void take_controls(Rover& r, float along, float fast) {
+    const float rate = 3.2f*physics::kStep;
+    const Vec2 wheel = act_drive();
+    r.steer += std::clamp(wheel.x - r.steer, -rate, rate);
+    const float push = wheel.y;
+    r.throttle = r.brake = r.hand_brake = 0.0f;
+    constexpr float kRolling = 0.8f, kBeforeReverse = 0.25f;
+    r.halted = along > kRolling ? 0.0f : r.halted + physics::kStep;
+    // No gatilho esquerdo, frear e dar re' sao o mesmo gesto: entre um e outro ele para um instante.
+    const bool only_braking = uses_pad() && push < 0.0f && r.halted < kBeforeReverse;
+    if ((push > 0.0f ? along : -along) < -kRolling && push != 0.0f) {
+        r.brake = std::fabs(push);                      // contra o movimento, primeiro freia
+    } else if (only_braking) {
+        r.brake = 1.0f;
+    } else if (push != 0.0f) {
+        r.throttle = push;
+        if (push < 0.0f && along < -kReverse) r.throttle = 0.0f;
+    } else {
+        r.brake = fast < kRolling ? 1.0f : 0.07f;       // solto, vai parando sozinho
+        if (fast < kRolling) r.hand_brake = 1.0f;
+    }
+    if (act_down(Act::Handbrake)) {
+        r.throttle = 0.0f;
+        r.hand_brake = 1.0f;
+    }
+}
+
+void stall_in_water(Rover& r, const World& world) {
+    const Vec3 at = physics::pose(r.body).position;
+    constexpr float kFord = 1.15f;                      // agua acima do cubo das rodas afoga o motor
+    const bool flooded = water_depth(world, at.x, at.z) > kFord;
+    if (flooded) r.throttle = 0.0f;
+    if (flooded && !r.warned_water)
+        ui::avisar("Água funda demais para o rover. <Aperte R para voltar à margem.|Segure {roda} e escolha Desvirar o rover.>", ui::TipoAviso::Aviso);
+    r.warned_water = flooded;
+}
+
+void grip_the_ground(Rover& r, const World& world) {
+    for (size_t i = 0; i < r.wheels.size(); ++i) {
+        if (!r.wheels[i].touching) continue;
+        const Vec3 on = r.wheels[i].contact;
+        const int tx = world_to_tile(on.x), tz = world_to_tile(on.z);
+        if (world.in_bounds(tx, tz)) physics::set_grip(r.body, (int)i, grip_of(world.get_ground(tx, tz)));
+    }
+}
+
+// Antes de cada passo de 1/60 s.
+void before_step(World& world) {
+    Rover& r = s_rover;
+    if (!physics::alive(r.body) || !physics::awake(r.body)) return;
+    const Vec3 velocity = physics::velocity(r.body);
+    feel_crash(r, velocity);
 
     const Vec3 ahead = v_forward(physics::pose(r.body).rotation);
     const float along = vec3_dot(velocity, ahead), fast = std::max(std::fabs(along), 0.1f);
@@ -362,58 +412,21 @@ void before_step(World& world) {
     // De perto do volante ao limite: quanto mais rapido, menos vira, e assim nao tomba.
     const float widest = std::atan(0.5f*(kAxleZ[0] - kAxleZ[2])*kSideGrip/(fast*fast));
     const float limit = std::min(1.0f, widest/kFrontSteer);
-    const float rate = 3.2f*physics::kStep;
     physics::VehicleInput input;
-    input.steer = r.steer*limit;
+    input.steer = r.steer*limit;                        // o volante responde no passo seguinte
+    if (r.driving) {
+        take_controls(r, along, fast);
+        stall_in_water(r, world);
+    }
     input.throttle = r.throttle;
     input.brake = r.brake;
     input.hand_brake = r.hand_brake;
-    if (r.driving) {
-        const Vec2 wheel = act_drive();
-        r.steer += std::clamp(wheel.x - r.steer, -rate, rate);
-        const float push = wheel.y;
-        r.throttle = r.brake = r.hand_brake = 0.0f;
-        constexpr float kRolling = 0.8f, kBeforeReverse = 0.25f;
-        r.halted = along > kRolling ? 0.0f : r.halted + physics::kStep;
-        // No gatilho esquerdo, frear e dar re' sao o mesmo gesto: entre um e outro ele para um instante.
-        const bool only_braking = uses_pad() && push < 0.0f && r.halted < kBeforeReverse;
-        if ((push > 0.0f ? along : -along) < -kRolling && push != 0.0f) {
-            r.brake = std::fabs(push);                      // contra o movimento, primeiro freia
-        } else if (only_braking) {
-            r.brake = 1.0f;
-        } else if (push != 0.0f) {
-            r.throttle = push;
-            if (push < 0.0f && along < -kReverse) r.throttle = 0.0f;
-        } else {
-            r.brake = fast < kRolling ? 1.0f : 0.07f;       // solto, vai parando sozinho
-            if (fast < kRolling) r.hand_brake = 1.0f;
-        }
-        if (act_down(Act::Handbrake)) {
-            r.throttle = 0.0f;
-            r.hand_brake = 1.0f;
-        }
-        const Vec3 at = physics::pose(r.body).position;
-        constexpr float kFord = 1.15f;                      // agua acima do cubo das rodas afoga o motor
-        const bool flooded = water_depth(world, at.x, at.z) > kFord;
-        if (flooded) r.throttle = 0.0f;
-        if (flooded && !r.warned_water)
-            ui::avisar("Água funda demais para o rover. <Aperte R para voltar à margem.|Segure {roda} e escolha Desvirar o rover.>", ui::TipoAviso::Aviso);
-        r.warned_water = flooded;
-        input.throttle = r.throttle;
-        input.brake = r.brake;
-        input.hand_brake = r.hand_brake;
-    }
     physics::drive(r.body, input);
 
     // Sem bateria anda no gerador de emergencia; sem casco, com o motor avariado.
     const bool broken = r.saved.hull <= 0.0f;
     physics::set_motor(r.body, kTorque*(broken ? 0.55f : 1.0f), kMaxRpm*(r.flat ? 0.18f : broken ? 0.32f : 1.0f));
-    for (size_t i = 0; i < r.wheels.size(); ++i) {
-        if (!r.wheels[i].touching) continue;
-        const Vec3 on = r.wheels[i].contact;
-        const int tx = world_to_tile(on.x), tz = world_to_tile(on.z);
-        if (world.in_bounds(tx, tz)) physics::set_grip(r.body, (int)i, grip_of(world.get_ground(tx, tz)));
-    }
+    grip_the_ground(r, world);
 }
 
 // Quem esta' na frente da lataria em movimento se machuca, e o rover perde embalo. Sem casco, falta forca.

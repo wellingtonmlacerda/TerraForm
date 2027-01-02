@@ -133,6 +133,37 @@ TEST(terreno, fim_do_deslize_e_a_malha_do_nivel_seguinte) {
     CHECK_NEAR(at(3, 1).coarse_y, 0.5f*(at(4, 0).y + at(2, 2).y), 0.001f);
 }
 
+// A sombra pula o bloco que não sobe mais depressa que o raio do sol: a conta tem que valer para a malha de qualquer nível.
+TEST(terreno, nenhum_nivel_sobe_mais_depressa_que_a_inclinacao_do_bloco) {
+    const World world = make_world();
+    for (int block = 0; block < 16; ++block) {
+        CASE("bloco " << block);
+        const Region region(world, block%4, block/4);
+        const Ground fine = build_fine_ground(region), distant = build_far_ground(region);
+        const float limit_x = std::max(fine.steep_x, distant.steep_x), limit_z = std::max(fine.steep_z, distant.steep_z);
+        float over = 0.0f;
+        for (int level = 0; level < kLevels; ++level) {
+            const bool detail = level < kFineLevels;
+            const Ground& ground = detail ? fine : distant;
+            const int cells = detail ? kFineCells : kFarCells, step = 1 << (detail ? level : level - kFineLevels);
+            const float metres = 0.5f*(float)(1 << level);
+            auto at = [&](int x, int z) { return ground.vertices[(size_t)(z*(cells + 1) + x)].y; };
+            for (int z = 0; z + step <= cells; z += step)
+                for (int x = 0; x + step <= cells; x += step) {
+                    over = std::max(over, std::fabs(at(x + step, z) - at(x, z))/metres - limit_x);
+                    over = std::max(over, std::fabs(at(x, z + step) - at(x, z))/metres - limit_z);
+                }
+        }
+        CHECK_NEAR(over, 0.0f, 0.001f);
+    }
+
+    World plain(kSize, kSize, 1, false);
+    for (int z = 0; z < kSize; ++z)
+        for (int x = 0; x < kSize; ++x) plain.set_height(x, z, 60);
+    const Ground flat = build_fine_ground(Region(plain, 1, 1));
+    CHECK_NEAR(flat.steep_x + flat.steep_z, 0.0f, 0.001f);
+}
+
 TEST(terreno, mudar_uma_coluna_refaz_so_os_blocos_ao_alcance) {
     World world = make_world();
     const Vec2 eye{0.0f, 0.0f};

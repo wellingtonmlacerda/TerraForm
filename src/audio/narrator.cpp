@@ -1,11 +1,14 @@
 #include "audio/narrator.h"
 
 #include "audio/bank.h"
+#include "user_paths.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <mutex>
+#include <set>
 
 namespace audio {
 
@@ -13,13 +16,24 @@ namespace {
 
 constexpr float kCut = 0.08f;                   // quem e' interrompido some em vez de estalar
 
+// A mesma fala e' carregada a cada vez que toca, e em linhas diferentes: o log leva uma linha por arquivo.
+void log_silent_line(const std::string& path, const char* why) {
+    static std::mutex lock;
+    static std::set<std::string> told;
+    const std::scoped_lock guard(lock);
+    if (told.insert(path).second) log_line("fala %s fica só com a legenda: %s", path.c_str(), why);
+}
+
 // Sem o arquivo a fala fica so' com a legenda. Uma excecao daqui sairia por get(), no meio do quadro do jogo.
 std::unique_ptr<Clip> load_line(const std::string& path) {
+    const char* why = "ausente ou estragado";
     try {
         auto line = std::make_unique<Clip>();
         if (decode(read_file(path), *line, kLineRate)) return line;
     } catch (const std::exception&) {
+        why = "não coube na memória";
     }
+    log_silent_line(path, why);
     return nullptr;
 }
 

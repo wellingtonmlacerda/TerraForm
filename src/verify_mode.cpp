@@ -1,15 +1,19 @@
 #include "verify_mode.h"
 
 #include "app_options.h"
+#include "camera.h"
 #include "ui/hud.h"
 #include "game_clock.h"
 #include "game_state.h"
 #include "gfx/gfx.h"
 #include "gfx/invalid_pixels.h"
 #include "input.h"
+#include "math_core.h"
+#include "player_physics.h"
 #include "raylib_platform.h"
 #include "save_load.h"
 #include "session_state.h"
+#include "terrain/cpu_clock.h"
 #include "terrain/terrain.h"
 #include "ui_hud.h"
 #include "user_paths.h"
@@ -126,14 +130,14 @@ void enter_world(const WorldSource& source) {
     g_onboarding = OnboardingState{true, true, true, true, true, true, true, true, true, true};
 }
 
-void simulate_step(const VerifyScene& scene) {
+void simulate_step(const VerifyScene& scene, float seconds = kStepSeconds) {
     game_clock_advance();
     if (scene.step) scene.step();
     // No jogo quem copia o mouse para estas globais e' process_input_events(), que aqui nao roda.
     const Vec2 mouse = mouse_position();
     g_mouse_x = (int)mouse.x;
     g_mouse_y = (int)mouse.y;
-    update_game(kStepSeconds);
+    update_game(seconds);
 }
 
 void draw_frame(const AppOptions& options) {
@@ -174,7 +178,8 @@ bool inspect_frame(const VerifyScene& scene, SceneResult& result) {
     return false;
 }
 
-void warm_up_and_capture(const VerifyScene& scene, const AppOptions& options, SceneResult& result) {
+// Leva a cena ao ponto; `capture` grava a foto dela e confere os pixels.
+void warm_up(const VerifyScene& scene, const AppOptions& options, SceneResult& result, bool capture) {
     for (;;) {
         simulate_step(scene);
         draw_frame(options);
@@ -182,11 +187,12 @@ void warm_up_and_capture(const VerifyScene& scene, const AppOptions& options, Sc
 
         const bool ready = result.warmup_steps >= scene.warmup_steps && terrain::stats().waiting == 0 &&
                            (!scene.ready || scene.ready());
-        if (ready) {
+        if (ready && capture) {
             save_screenshot(options, options.out_dir + scene.name + ".png");
             inspect_frame(scene, result);
         }
         EndDrawing();
+        gfx::limit_queue();
         if (ready) return;
         if (result.warmup_steps >= kMaxWarmupSteps) throw SceneError("a cena nao ficou pronta a tempo");
     }
@@ -317,7 +323,7 @@ void stain(const VerifyScene& scene, const AppOptions& options, SceneResult& res
     constexpr Vec2 kPlaces[9] = {{0.550f, 0.563f}, {0.417f, 0.622f}, {0.517f, 0.622f}, {0.483f, 0.711f}, {0.250f, 0.150f},
                                  {0.800f, 0.850f}, {0.750f, 0.450f}, {0.0f, 0.0f}, {1.0f, 1.0f}};
     constexpr int kNear = 16, kFarTolerance = 4, kNearTolerance = 64;       // o antisserrilhado procura ao longo da borda
-    const float scale = (float)options.scale_percent / 100.0f;
+    const float scale = options.scale_percent ? (float)options.scale_percent / 100.0f : 1.0f;
     const int width = (int)((float)options.width * scale), height = (int)((float)options.height * scale);
     for (const Case& test : kCases) {
         std::vector<gfx::BadPixel> bad;
@@ -406,22 +412,26 @@ void measure_plants(const VerifyScene& scene, const AppOptions& options, SceneRe
     result.plants.cpu_with = summarize(cpu[1]).min;
 }
 
+void open_scene(const VerifyScene& scene, const WorldSource& source, const AppOptions& options) {
+    session_state_restore();
+    input_simulation_start();
+    simulate_mouse_position(options.width * 0.5f, 0.0f);   // no alto da tela, onde nao mira em nada
+    game_clock_use_fixed_step(kStepSeconds);
+    if (scene.in_world) {
+        enter_world(source);
+    } else {
+        delete g_world;
+        g_world = nullptr;
+    }
+    scene.prepare();
+}
+
 SceneResult run_scene(const VerifyScene& scene, const WorldSource& source, const AppOptions& options) {
     SceneResult result;
     result.name = scene.name;
     try {
-        session_state_restore();
-        input_simulation_start();
-        simulate_mouse_position(options.width * 0.5f, 0.0f);   // no alto da tela, onde nao mira em nada
-        game_clock_use_fixed_step(kStepSeconds);
-        if (scene.in_world) {
-            enter_world(source);
-        } else {
-            delete g_world;
-            g_world = nullptr;
-        }
-        scene.prepare();
-        warm_up_and_capture(scene, options, result);
+        open_scene(scene, source, options);
+        warm_up(scene, options, result, true);
         if (scene.film_frames) film(scene, options, result);
         if (scene.sweep_frames) {
             sweep(scene, options, result);
@@ -434,6 +444,86 @@ SceneResult run_scene(const VerifyScene& scene, const WorldSource& source, const
     } catch (const SceneError& error) {
         result.error = error.what();
     }
+    return result;
+}
+
+// ============= --bench =============
+// A cena rodando como em jogo: relogio real, resolucao dinamica, sem esperar a placa a cada quadro. Vsync
+// desligado para a conta passar da frequencia do monitor.
+constexpr double kBenchSettleSeconds = 4.0, kBenchSeconds = 10.0;
+
+struct BenchResult {
+    std::string name, error;
+    double fps = 0.0, p50 = 0.0, p95 = 0.0, p99 = 0.0, max = 0.0;    // ms entre uma troca de quadro e a seguinte
+    double scale = 0.0;                                             // media
+    double update_cpu = 0.0, draw_cpu = 0.0, swap = 0.0;            // medianas: processador; na troca, relogio
+    gfx::Timings gfx{};
+    terrain::Cost ground{};
+};
+
+double median(std::vector<double> samples) { return summarize(std::move(samples)).p50; }
+
+BenchResult bench_scene(const VerifyScene& scene, const WorldSource& source, const AppOptions& options) {
+    BenchResult result;
+    result.name = scene.name;
+    try {
+        open_scene(scene, source, options);
+        SceneResult ignored;
+        warm_up(scene, options, ignored, false);
+    } catch (const SceneError& error) {
+        result.error = error.what();
+        return result;
+    }
+    game_clock_use_fixed_step(0.0f);
+    gfx::restart_scale();
+
+    std::vector<double> frame, update, draw, swap;
+    double scale_sum = 0.0, turned = 0.0;
+    const auto start = Clock::now();
+    auto last = start;
+    while (elapsed_ms(start, last) < (kBenchSettleSeconds + kBenchSeconds) * 1000.0) {
+        const double seconds = elapsed_ms(start, last) / 1000.0;
+        // Vista indo e voltando 25 graus para cada lado. Cena que ja' gira a camera sozinha escreve por cima.
+        const double turn = 25.0 * std::sin(seconds * 1.1);
+        g_camera.yaw += (float)(turn - turned);
+        turned = turn;
+        if (g_world) g_player.hp = 100;     // a luta dura a medida inteira
+        const double before = terrain::thread_cpu_ms();
+        simulate_step(scene, std::clamp(game_frame_time(), 0.0001f, 0.1f));
+        const double simulated = terrain::thread_cpu_ms();
+        draw_frame(options);
+        const double drawn = terrain::thread_cpu_ms();
+        const auto submitted = Clock::now();
+        EndDrawing();
+        gfx::limit_queue();
+        const auto now = Clock::now();
+        if (seconds < kBenchSettleSeconds) {
+            gfx::take_timings();
+            terrain::take_cost();
+        } else {
+            frame.push_back(elapsed_ms(last, now));
+            update.push_back(simulated - before);
+            draw.push_back(drawn - simulated);
+            swap.push_back(elapsed_ms(submitted, now));
+            scale_sum += gfx::scene_scale();
+        }
+        last = now;
+    }
+    double total = 0.0;
+    for (const double ms : frame) total += ms;
+    result.fps = 1000.0 * (double)frame.size() / total;
+    result.scale = scale_sum / (double)frame.size();
+    result.update_cpu = median(update);
+    result.draw_cpu = median(draw);
+    result.swap = median(swap);
+    std::sort(frame.begin(), frame.end());
+    const auto percentile = [&](double p) { return frame[(size_t)(p * (double)(frame.size() - 1) + 0.5)]; };
+    result.p50 = percentile(0.50);
+    result.p95 = percentile(0.95);
+    result.p99 = percentile(0.99);
+    result.max = frame.back();
+    result.gfx = gfx::take_timings();
+    result.ground = terrain::take_cost();
     return result;
 }
 
@@ -460,7 +550,7 @@ bool write_report(const std::string& path, const AppOptions& options, const Worl
     file << "{\n"
          << "  \"jogo\": " << json_string(std::string(kGameName) + " " + kGameVersion) << ",\n"
          << "  \"resolucao\": \"" << options.width << "x" << options.height << "\",\n"
-         << "  \"escala_da_cena\": " << options.scale_percent << ",\n"
+         << "  \"escala_da_cena\": " << (options.scale_percent ? options.scale_percent : 100) << ",\n"
          << "  \"gpu\": " << json_string((const char*)glGetString(kGlRenderer)) << ",\n"
          << "  \"opengl\": " << json_string((const char*)glGetString(kGlVersion)) << ",\n";
     if (source.generated) {
@@ -508,6 +598,32 @@ bool write_report(const std::string& path, const AppOptions& options, const Worl
             file << gfx_ms;
         } else {
             file << ", \"ok\": false, \"erro\": " << json_string(result.error);
+        }
+        file << "}" << (i + 1 < results.size() ? "," : "") << "\n";
+    }
+    file << "  ]\n}\n";
+    return file.good();
+}
+
+bool write_bench(const std::string& path, const AppOptions& options, const std::vector<BenchResult>& results) {
+    std::ofstream file(path);
+    file << "{\n  \"jogo\": " << json_string(std::string(kGameName) + " " + kGameVersion) << ",\n"
+         << "  \"resolucao\": \"" << options.width << "x" << options.height << "\",\n"
+         << "  \"gpu\": " << json_string((const char*)glGetString(kGlRenderer)) << ",\n  \"cenas\": [\n";
+    for (size_t i = 0; i < results.size(); ++i) {
+        const BenchResult& r = results[i];
+        file << "    {\"nome\": " << json_string(r.name);
+        if (!r.error.empty()) {
+            file << ", \"erro\": " << json_string(r.error);
+        } else {
+            char text[640];
+            std::snprintf(text, sizeof(text),
+                          ", \"fps\": %.1f, \"p50\": %.2f, \"p95\": %.2f, \"p99\": %.2f, \"max\": %.2f, \"escala\": %.3f, "
+                          "\"cpu_jogo\": %.2f, \"cpu_desenho\": %.2f, \"troca\": %.2f, \"gpu_sombra\": %.2f, \"gpu_cena\": %.2f, \"gpu_pos\": %.2f, "
+                          "\"gpu_solo\": %.2f, \"gpu_pedras\": %.2f, \"gpu_agua\": %.2f, \"gpu_plantas\": %.2f, \"cpu_solo\": %.2f",
+                          r.fps, r.p50, r.p95, r.p99, r.max, r.scale, r.update_cpu, r.draw_cpu, r.swap, r.gfx.shadow_gpu, r.gfx.scene_gpu,
+                          r.gfx.post_gpu, r.ground.ground, r.ground.rocks, r.ground.water, r.ground.plants, r.ground.cpu);
+            file << text;
         }
         file << "}" << (i + 1 < results.size() ? "," : "") << "\n";
     }
@@ -583,6 +699,7 @@ int run_verify_mode(const AppOptions& requested) {
     }
 
     if (!open_hidden_window(options)) return 1;
+    if (options.bench) ClearWindowState(FLAG_VSYNC_HINT);
     block_saving();
     g_hide_hud = options.no_hud;
     g_capture_scale = (float)options.scale_percent / 100.0f;
@@ -597,6 +714,25 @@ int run_verify_mode(const AppOptions& requested) {
                                                    options.has_seed ? options.seed : kDefaultSeed);
         source.generation_ms = elapsed_ms(start, Clock::now());
         std::printf("mundo %u gerado em %.1f s\n", source.generated->seed, source.generation_ms / 1000.0);
+    }
+
+    if (options.bench) {
+        std::vector<BenchResult> measured;
+        bool ok = true;
+        for (const VerifyScene& scene : scenes) {
+            measured.push_back(bench_scene(scene, source, options));
+            const BenchResult& r = measured.back();
+            ok = ok && r.error.empty();
+            if (r.error.empty())
+                std::printf("%-22s %5.1f quadros/s  p50 %.1f  p95 %.1f  p99 %.1f  cena %.0f%%  cpu %.1f+%.1f  placa %.1f\n", scene.name, r.fps, r.p50,
+                            r.p95, r.p99, 100.0 * r.scale, r.update_cpu, r.draw_cpu, r.gfx.shadow_gpu + r.gfx.scene_gpu + r.gfx.post_gpu);
+            else
+                std::fprintf(stderr, "%-22s FALHOU: %s\n", scene.name, r.error.c_str());
+            std::fflush(stdout);
+        }
+        ok = write_bench(options.out_dir + "bench.json", options, measured) && ok;
+        unload_game_systems();
+        return ok ? 0 : 1;
     }
 
     std::vector<SceneResult> results;

@@ -796,7 +796,10 @@ static void render_physics_debug_3d() {
 // O mundo inteiro, menos o ceu. Serve para os tres passes: cada parte desenha so' o
 // que pertence ao passe pedido.
 static void draw_world(gfx::Pass pass) {
-    terrain::draw(pass);
+    // O solo e' o material mais caro da tela: entre os solidos ele vem por ultimo, e o chao que a base, o rover e o
+    // jogador tapam nem chega a ser calculado.
+    const bool ground_last = pass == gfx::Pass::Opaque;
+    if (!ground_last) terrain::draw(pass);
     objects_draw(pass);
     base_exterior_draw(pass);
     modules_draw(pass);
@@ -814,10 +817,11 @@ static void draw_world(gfx::Pass pass) {
     base_beacon_draw(pass);
     waypoint_beam_draw(pass);
     weather_draw(pass);
+    if (ground_last) terrain::draw(pass);
     if (pass == gfx::Pass::Transparent && g_debug && DEBUG_DRAW_COLLISIONS) render_physics_debug_3d();
 }
 
-float g_capture_scale = 1.0f;       // resolucao da cena no modo de verificacao
+float g_capture_scale = 0.0f;       // resolucao da cena pedida por --scale; 0 = a do jogo
 
 // Por nivel de qualidade grafica (GameSettings::graphics_quality): quantos milissegundos de placa o quadro
 // pode gastar antes de a cena baixar de resolucao, e ate' onde ela sobe.
@@ -830,7 +834,7 @@ static gfx::Options render_options() {
     options.max_scale = kMaxScale[quality];
     options.gpu_budget_ms = kGpuBudget[quality];
     // Modo de verificacao: a mesma cena tem de sair igual em qualquer maquina.
-    if (game_clock_is_fixed()) options.fixed_scale = g_capture_scale;
+    options.fixed_scale = game_clock_is_fixed() && g_capture_scale <= 0.0f ? 1.0f : g_capture_scale;
     options.cascades = quality == 0 ? 1 : gfx::kCascades;
     options.brightness = g_settings.brightness;
     options.bloom = g_lighting.bloom_intensity;
@@ -1085,12 +1089,6 @@ static void use_tools() {
 }
 
 // ============= Update =============
-// update_game() loses "static" here: win32_platform.cpp's WinMain() (the win32_platform
-// extraction stage, the last of this whole refactor) calls it from another translation
-// unit now, via its own forward declaration (no header owns render_world()/update_game()
-// themselves, since they are the two intentional final orchestrators left in this file,
-// not a reusable module) - same pattern as every other "lost static" function in this
-// codebase's extraction stages.
 // Meteoro raro com recurso coletavel - ver struct FallingMeteor acima. So 1 ativo por vez;
 // dispara num intervalo aleatorio bem longo (5-15 minutos), caindo perto (nao em cima) do
 // jogador. Ao pousar, larga um Cristal coletavel (ver spawn_item_drop) e um estouro de
@@ -1179,51 +1177,47 @@ static void update_meteors(float dt) {
     }
 }
 
-void update_game(float dt) {
-    actions_update(input_screen(), dt);
-    menu_pad_news();
-    laser_trigger_frame();
-    rumble_update(dt);
-    if (g_state == GameState::Menu) {
-        update_menu_input(dt);
-        return;
-    }
-    if (!g_world) return;
-
+// ------------- Telas e atalhos -------------
+// Os dois primeiros rodam antes das telas: com o mapa ou a pausa abertos, continuam.
+static void update_player_notices(float dt) {
     update_collect_popups(dt);
-    
-    // Atualizar onboarding
     update_onboarding(dt);
-    
-    // Atualizar fog of war do minimapa
     update_map_tick(dt);
+}
 
-    // Espalhamento de agua: consome a fila semeada por water_flood_from() (ao cavar). Progressivo de
-    // proposito - alguns tiles por tick - pra a agua ENTRAR no buraco visivelmente. Ver world.h.
-    if (g_world) update_water_flow(*g_world, dt);
+static void update_world_upkeep(float dt) {
+    update_water_flow(*g_world, dt);
 
-    // Stats timer (periodically recompute terraform score)
     g_stats_timer += dt;
     if (g_stats_timer >= 2.0f || g_surface_dirty) {
         g_stats_timer = 0.0f;
         g_surface_dirty = false;
         recompute_terraform_score(*g_world);
     }
+}
 
-    ui::roda_atualizar(dt);
-    read_presses();
-    const bool f3_pressed = key_pressed(KEY_F3, g_prev_f3);
-    const bool f4_pressed = key_pressed(KEY_F4, g_prev_f4);
-    const bool f6_pressed = key_pressed(KEY_F6, g_prev_f6);
-    const bool f7_pressed = key_pressed(KEY_F7, g_prev_f7);
+struct FunctionKeys {
+    bool f3, f4, f6, f7;
+};
 
+// Uma vez por quadro, em qualquer tela: e' aqui que o "apertou agora" de cada uma se renova.
+static FunctionKeys read_function_keys() {
+    const bool f3 = key_pressed(KEY_F3, g_prev_f3);
+    const bool f4 = key_pressed(KEY_F4, g_prev_f4);
+    const bool f6 = key_pressed(KEY_F6, g_prev_f6);
+    const bool f7 = key_pressed(KEY_F7, g_prev_f7);
+    return {f3, f4, f6, f7};
+}
+
+// Mapa, menus, pausa e construcao. true = a tela ficou com o quadro e o jogo nao anda.
+static bool update_screens(bool f3_pressed, float dt) {
     if (pressed(Act::Map) && g_state == GameState::Playing) {
         if (g_minimap.world_map_open) g_minimap.world_map_open = false;
         else ui::mapa_abrir();
     }
     if (g_minimap.world_map_open && g_state == GameState::Playing) {
         update_world_map(dt);
-        return;     // com o mapa aberto o jogador fica parado
+        return true;    // com o mapa aberto o jogador fica parado
     }
 
     // F3 alterna entre modos de debug: normal -> basico -> luzes do quadro -> normal
@@ -1236,19 +1230,12 @@ void update_game(float dt) {
         }
     }
 
-    // State machine - Menu/Paused/Settings/Dead input handling. Extracted verbatim to
-    // ui_menu.cpp's update_menu_input() - see ui_menu.h for details; each original
-    // "return;" became "return true;" (this frame's input was fully consumed by a menu
-    // screen), with a final "return false;" added for the Playing state (no menu state
-    // matched - fall through to this file's own Playing-state input code below).
-    if (update_menu_input(dt)) return;
-
-    // Playing state
+    if (update_menu_input(dt)) return true;
 
     if (pressed(Act::Pause)) {
         if (g_show_build_menu) g_show_build_menu = false;
         else g_state = GameState::Paused;
-        return;
+        return true;
     }
 
     // No controle o mesmo botao mergulha, e no voo desce.
@@ -1261,31 +1248,20 @@ void update_game(float dt) {
                 show_tip("{confirmar}", "<Construir (W/S escolhem)|Construir   {escolher} Escolher>", g_onboarding.shown_first_build_menu);
             }
         }
-        return;
-    }
-    
-    // Build menu navigation and actions. Extracted verbatim to building_interaction.cpp's
-    // update_build_menu_input() - see building_interaction.h for details; the original
-    // unconditional "return;" (when g_show_build_menu was open) became "return true;", with
-    // "return false;" added for when the menu isn't open (fall through to the rest of this
-    // function) - same "return true consumes the frame" convention as
-    // update_menu_input() above.
-    if (update_build_menu_input()) return;
-
-    animation_clock_advance(dt);
-    if (campaign::update(dt)) {          // cena: o jogador e a base param; o ceu, a chuva e o verde seguem
-        advance_day(dt);
-        weather_update(dt);
-        vegetation::update(dt);
-        return;
+        return true;
     }
 
+    return update_build_menu_input();
+}
+
+// true = o atalho gastou o quadro.
+static bool update_shortcuts(const FunctionKeys& keys) {
     if (pressed(Act::Recall)) {
         do_rare(Act::Recall);
-        return;
+        return true;
     }
 
-    if (f7_pressed) {
+    if (keys.f7) {
         reload_physics_config();
         reload_terrain_config();
         reload_sky_config();
@@ -1295,28 +1271,47 @@ void update_game(float dt) {
         reset_player_physics_runtime(false);
     }
 
-    if (f6_pressed) {
+    if (keys.f6) {
         build_physics_test_map(*g_world);
-        return;
+        return true;
     }
+    return false;
+}
 
-    // Update modules (energy/water/oxygen production, terraforming)
+// ------------- Mundo (uma vez por quadro) -------------
+static void update_world_systems(float dt) {
     update_modules(*g_world, dt);
     rare_actions_update(dt);
     weather_update(dt);
     vegetation::update(dt);
+}
 
+static void update_world_actors(float dt) {
+    update_meteors(dt);
+    update_creatures(dt);
+}
+
+// ------------- Jogador -------------
+struct PlayerMove {
+    PlayerPhysicsInput body;
+    bool enter_or_exit;     // o aperto que o rover nao gastou: vale para as portas
+};
+
+static PlayerMove move_player(float dt) {
     choose_element(dt);
     update_camera_range(dt);
     pad_camera_update(dt);
     aim_camera_update(dt);     // tambem ao volante: e' ele que baixa a arma de quem entrou mirando
 
-    // ============= MOVIMENTO 3D (TIMESTEP FIXO) =============
     const PlayerPhysicsInput body = read_body();
     if (!rover::driving()) step_player_physics(body, dt);
     bool enter_or_exit = pressed(Act::EnterExit);
     if (rover::update(*g_world, dt, enter_or_exit)) enter_or_exit = false;
-    loose::update(*g_world, dt);
+    return {body, enter_or_exit};
+}
+
+// Depois do passo: tremor, controle e a passada do boneco.
+static void animate_player(const PlayerPhysicsInput& body, float dt) {
     const bool has_input = body.has_move && !rover::driving();
 
     g_physics.landing_dust_timer = std::max(0.0f, g_physics.landing_dust_timer - dt);
@@ -1330,142 +1325,95 @@ void update_game(float dt) {
     if (g_player.is_moving) g_player.walk_timer += dt * (body.run ? 1.5f : 1.0f) * body.pace;
     else g_player.walk_timer *= 0.9f;
 
-    // walk_blend: 1 so' quando ha' input de movimento ativo, nao apenas velocidade residual -
-    // deslizando no gelo (soltou o movimento, corpo ainda escorregando por inercia) precisa
-    // parecer deslizar de pe' parado, nao continuar o ciclo de passada. Suavizado (nao um
-    // corte seco) pra nao "travar" as pernas de repente ao soltar o movimento.
-    // SO' anda quem esta NO CHAO. Antes bastava ter input + velocidade horizontal, entao voar com o
-    // jetpack segurando WASD tocava o ciclo de passada e as pernas balancavam no ar (relato do
-    // jogador: "meu personagem parece andar quando esta voando"). Nadar tambem nao e' caminhar.
+    // A passada so' com comando de movimento e no chao: deslizando no gelo, voando ou nadando as pernas
+    // nao andam. Suavizada para nao travarem de repente.
     bool grounded_for_walk = g_player.on_ground && !g_player.jetpack_active && !g_physics.in_water;
     float walk_blend_target = (has_input && g_player.is_moving && grounded_for_walk) ? 1.0f : 0.0f;
     float walk_blend_rate = 9.0f * dt;
     if (g_player.walk_blend < walk_blend_target) g_player.walk_blend = std::min(walk_blend_target, g_player.walk_blend + walk_blend_rate);
     else g_player.walk_blend = std::max(walk_blend_target, g_player.walk_blend - walk_blend_rate);
+}
 
-    update_meteors(dt);
-    update_creatures(dt);
+// O frio nao mata, o traje e' selado: morre-se de lava, falta de ar ou sede.
+static constexpr float kDamageDelay = 15.0f;    // segundos sem ar ou agua antes do dano
 
-    // === SURVIVAL MECHANICS ===
-    // Astronaut dies from: no oxygen OR no water (after 30 seconds without)
-    static float dehydration_timer = 0.0f;  // Time without water
-    static float suffocation_timer = 0.0f;  // Time without oxygen
-    static float damage_tick = 0.0f;
-    SESSION_STATE(dehydration_timer);
-    SESSION_STATE(suffocation_timer);
-    SESSION_STATE(damage_tick);
+struct Deprivation {
+    float dehydration = 0.0f, suffocation = 0.0f;   // segundos sem agua e sem oxigenio
+    float tick = 0.0f;                              // o dano vem de segundo em segundo
+};
 
-    const float kDamageDelay = 15.0f;  // 15 seconds before damage starts (was 30s)
-    // NOTA: frio extremo NAO mata mais o jogador (removido a pedido do usuario - "ele tem
-    // roupa de astronauta, isso nao deveria ocorrer... deveria morrer de sede ou falta de
-    // oxigenio, mas nao de frio"). O traje ja e um sistema termicamente selado por premissa
-    // do jogo; g_temperature continua existindo (mostrado no HUD, usado pela Fabrica de CO2
-    // e pela progressao de fases), so nao causa mais dano/morte por si so. A degradacao do
-    // traje (g_suit_integrity, ver comentario completo no topo do arquivo) e o unico jeito
-    // de ficar mais vulneravel longe da base hoje - isso sim amplifica sede/fome/oxigenio.
-    // Mesmo predicado do reabastecimento (update_modules) e do HUD - ver player_in_base_complex()
-    // em modules_building.h: disco da zona segura OU dentro do corredor/estufa.
-    bool near_base_shelter = player_in_base_complex();
-
-    // Integridade do traje: dreno CONTINUO (nao timer-depois-dano) enquanto fora do abrigo -
-    // ~2.5/min, ~40min pra zerar ficando fora o tempo todo (decadencia lenta de proposito).
-    // So sobe reparando na hora (tecla F, mais abaixo apos update_mining_and_placement) - ver
-    // comentario completo em g_suit_integrity (topo do arquivo).
-    const float kSuitDecayPerMin = 2.5f;
-    if (!near_base_shelter && !rover::has_air()) {
+// So' se recupera reparando.
+static void wear_suit(float dt) {
+    constexpr float kSuitDecayPerMin = 2.5f;
+    if (!player_in_base_complex() && !rover::has_air()) {
         g_suit_integrity = std::max(0.0f, g_suit_integrity - kSuitDecayPerMin / 60.0f * dt);
     }
+}
 
-    // === QUEIMADURA DE LAVA ===
-    // Pedido do jogador: "quando passo por cima deveria comecar a queimar e a dar dano".
-    // Antes a lava era 100% decorativa - nao existia NENHUM caminho de dano por lava no jogo
-    // (o unico dano de terreno era queda), entao dava pra ficar parado dentro dela sem
-    // consequencia nenhuma. Dano CONTINUO (nao timer-depois-dano como sede/oxigenio): pisar
-    // em lava e' consequencia imediata, nao uma privacao que se acumula.
-    {
-        static float lava_burn_accum = 0.0f;   // fracao de HP acumulada (dano e' int)
-        static float lava_warn_timer = 0.0f;
-        SESSION_STATE(lava_burn_accum);
-        SESSION_STATE(lava_warn_timer);
-        lava_warn_timer = std::max(0.0f, lava_warn_timer - dt);
+// Precisa estar junto do chao: voar por cima de lava nao queima.
+static bool standing_in_lava() {
+    const int tx = world_to_tile(g_player.pos.x);
+    const int tz = world_to_tile(g_player.pos.y);
+    if (!g_world->in_bounds(tx, tz) || g_world->get_ground(tx, tz) != Block::Lava) return false;
+    const float surface = terrain_surface_y(*g_world, g_player.pos.x, g_player.pos.y);
+    return g_player.pos_y <= surface + 1.2f;
+}
 
-        int lava_tx = world_to_tile(g_player.pos.x);
-        int lava_tz = world_to_tile(g_player.pos.y);
-        bool standing_in_lava = false;
-        if (g_world->in_bounds(lava_tx, lava_tz) && g_world->get_ground(lava_tx, lava_tz) == Block::Lava) {
-            // Precisa estar NO chao/junto dele - voar por cima de lava nao queima (mesma
-            // licao do bug de voar sobre agua: "o chao embaixo e' X" nao e' "estou em X").
-            float lava_surface = terrain_surface_y(*g_world, g_player.pos.x, g_player.pos.y);
-            standing_in_lava = (g_player.pos_y <= lava_surface + 1.2f);
-        }
+// Dano continuo, sem carencia: atravessar um riacho estreito da', ficar parado mata.
+static void burn_in_lava(float dt) {
+    static float lava_burn_accum = 0.0f;   // fracao de HP acumulada (dano e' int)
+    static float lava_warn_timer = 0.0f;
+    SESSION_STATE(lava_burn_accum);
+    SESSION_STATE(lava_warn_timer);
+    lava_warn_timer = std::max(0.0f, lava_warn_timer - dt);
 
-        if (standing_in_lava && !rover::takes_heat(dt)) {
-            // ~12 HP/s: da pra atravessar um riacho estreito correndo e sobreviver, mas ficar
-            // parado dentro de um lago de lava mata em ~8s. Tambem consome o traje rapido.
-            const float through = campaign::lava_shield();      // o traje termico segura a maior parte
-            lava_burn_accum += 12.0f * through * dt;
-            g_suit_integrity = std::max(0.0f, g_suit_integrity - 6.0f * through * dt);
-            int whole = (int)lava_burn_accum;
-            if (whole > 0) {
-                lava_burn_accum -= (float)whole;
-                g_player.hp = std::max(0, g_player.hp - whole);
-            }
-            if (lava_warn_timer <= 0.0f) {
-                ui::avisar("Lava! Saia daí.", ui::TipoAviso::Critico);
-                lava_warn_timer = 1.0f;
-            }
-            if (g_player.hp <= 0) {
-                player_died(DeathCause::Lava);
-                lava_burn_accum = 0.0f;
-            }
-        } else {
-            lava_burn_accum = 0.0f;
-        }
+    if (!standing_in_lava() || rover::takes_heat(dt)) {
+        lava_burn_accum = 0.0f;
+        return;
     }
-    // A porta da cupula NAO tem mais teleporte. Ela existia porque a colisao da base era um
-    // cilindro invisivel de 360 graus sem excecao de angulo, entao a unica forma de atravessar em
-    // qualquer ponto era um pulinho por proximidade. Agora as paredes sao blocos de verdade com
-    // VAOS reais nos corredores (ver generate_base) - o jogador simplesmente anda pela porta, que
-    // e' desenhada como escotilha em volta do proprio vao. Nada de teleporte, nada de gatilho.
-
-
-    // Track time without resources
-    if (g_water_res <= 0.0f) {
-        dehydration_timer += dt;
-    } else {
-        dehydration_timer = 0.0f; // Reset when water is available
+    const float through = campaign::lava_shield();      // o traje termico segura a maior parte
+    lava_burn_accum += 12.0f * through * dt;
+    g_suit_integrity = std::max(0.0f, g_suit_integrity - 6.0f * through * dt);
+    int whole = (int)lava_burn_accum;
+    if (whole > 0) {
+        lava_burn_accum -= (float)whole;
+        g_player.hp = std::max(0, g_player.hp - whole);
     }
-
-    if (g_oxygen <= 0.0f && !rover::has_air()) {
-        suffocation_timer += dt;
-    } else {
-        suffocation_timer = 0.0f; // Reset when oxygen is available
+    if (lava_warn_timer <= 0.0f) {
+        ui::avisar("Lava! Saia daí.", ui::TipoAviso::Critico);
+        lava_warn_timer = 1.0f;
     }
-
-    // Damage tick (every second)
-    damage_tick += dt;
-    if (damage_tick >= 1.0f) {
-        damage_tick = 0.0f;
-
-        // Suffocation damage - only after 30 seconds without oxygen
-        if (suffocation_timer > kDamageDelay) {
-            g_player.hp = std::max(0, g_player.hp - 10);
-            if (g_player.hp <= 0) {
-                player_died(DeathCause::Oxygen);
-                return;
-            }
-        }
-
-        // Dehydration damage - only after 30 seconds without water
-        if (dehydration_timer > kDamageDelay) {
-            g_player.hp = std::max(0, g_player.hp - 8);
-            if (g_player.hp <= 0) {
-                player_died(DeathCause::Thirst);
-                return;
-            }
-        }
+    if (g_player.hp <= 0) {
+        player_died(DeathCause::Lava);
+        lava_burn_accum = 0.0f;
     }
+}
 
+// true = o golpe matou.
+static bool hurt(int damage, DeathCause cause) {
+    g_player.hp = std::max(0, g_player.hp - damage);
+    if (g_player.hp > 0) return false;
+    player_died(cause);
+    return true;
+}
+
+// false = morreu de falta de ar ou de sede, e o quadro acaba ali.
+static bool starve(Deprivation& lack, float dt) {
+    if (g_water_res <= 0.0f) lack.dehydration += dt;
+    else lack.dehydration = 0.0f;
+
+    if (g_oxygen <= 0.0f && !rover::has_air()) lack.suffocation += dt;
+    else lack.suffocation = 0.0f;
+
+    lack.tick += dt;
+    if (lack.tick < 1.0f) return true;
+    lack.tick = 0.0f;
+    if (lack.suffocation > kDamageDelay && hurt(10, DeathCause::Oxygen)) return false;
+    if (lack.dehydration > kDamageDelay && hurt(8, DeathCause::Thirst)) return false;
+    return true;
+}
+
+static void pulse_low_air(float dt) {
     constexpr float kLowAir = 15.0f, kLowAirBeat = 2.0f;
     static float low_air_beat = 0.0f;
     SESSION_STATE(low_air_beat);
@@ -1474,74 +1422,119 @@ void update_game(float dt) {
         rumble(Rumble::LowAir);
         low_air_beat = kLowAirBeat;
     }
+}
 
-    // Warnings when resources are empty (before damage starts)
-    // Increased interval from 3s to 5s to reduce spam
+static void warn_air_running_out() {
+    ui::avisar("Oxigênio acabando. A base está a " +
+               std::to_string((int)std::hypot(tile_center(g_base_x) - g_player.pos.x, tile_center(g_base_y) - g_player.pos.y)) +
+               " m.", ui::TipoAviso::Critico);
+    // Primeiro a dica de voltar; na vez seguinte, a de nao depender da base.
+    if (!g_onboarding.shown_return_to_base) {
+        show_tip("{base}", "<Voltar à base para respirar|Segure e escolha Voltar à base>", g_onboarding.shown_return_to_base);
+    } else if (!g_onboarding.shown_low_oxygen) {
+        show_tip("{construir}", "Um Gerador de oxigênio te deixa ir longe", g_onboarding.shown_low_oxygen);
+    }
+}
+
+// Um aviso de recurso por vez, o mais urgente.
+static void warn_shortage(const Deprivation& lack) {
+    const bool refilling = rover::has_air();
+    if (g_oxygen <= 0.0f && !refilling && lack.suffocation < kDamageDelay) {
+        int seconds_left = (int)(kDamageDelay - lack.suffocation);
+        ui::avisar("Sem oxigênio! Dano em " + std::to_string(seconds_left) + " s.", ui::TipoAviso::Critico);
+    } else if (g_water_res <= 0.0f && lack.dehydration < kDamageDelay) {
+        int seconds_left = (int)(kDamageDelay - lack.dehydration);
+        ui::avisar("Sem água! Dano em " + std::to_string(seconds_left) + " s.", ui::TipoAviso::Critico);
+    } else if (g_oxygen < 15.0f && g_oxygen > 0.0f && !refilling) {
+        warn_air_running_out();
+    } else if (g_water_res < 15.0f && g_water_res > 0.0f) {
+        ui::avisar("Pouca água. Construa um Extrator de água.", ui::TipoAviso::Aviso);
+        if (!g_onboarding.shown_low_water) {
+            show_tip("{usar}", "Quebre gelo para ter água", g_onboarding.shown_low_water);
+        }
+    }
+}
+
+static void update_warnings(const Deprivation& lack, float dt) {
     static float warn_timer = 0.0f;
     SESSION_STATE(warn_timer);
     warn_timer += dt;
-    if (warn_timer >= 5.0f) {
-        warn_timer = 0.0f;
+    if (warn_timer < 5.0f) return;
+    warn_timer = 0.0f;
 
-        // Ao volante, F conserta o casco.
-        if (g_suit_integrity <= 30.0f && !rover::driving()) {
-            ui::avisar("Traje danificado. <Aperte F para reparar.|Segure {roda} e escolha Reparar o traje.>", ui::TipoAviso::Aviso);
-        }
-
-        const bool refilling = rover::has_air();
-        if (g_oxygen <= 0.0f && !refilling && suffocation_timer < kDamageDelay) {
-            int seconds_left = (int)(kDamageDelay - suffocation_timer);
-            ui::avisar("Sem oxigênio! Dano em " + std::to_string(seconds_left) + " s.", ui::TipoAviso::Critico);
-        } else if (g_water_res <= 0.0f && dehydration_timer < kDamageDelay) {
-            int seconds_left = (int)(kDamageDelay - dehydration_timer);
-            ui::avisar("Sem água! Dano em " + std::to_string(seconds_left) + " s.", ui::TipoAviso::Critico);
-        } else if (g_oxygen < 15.0f && g_oxygen > 0.0f && !refilling) {
-            ui::avisar("Oxigênio acabando. A base está a " +
-                       std::to_string((int)std::hypot(tile_center(g_base_x) - g_player.pos.x, tile_center(g_base_y) - g_player.pos.y)) +
-                       " m.", ui::TipoAviso::Critico);
-            // Onboarding: dica para voltar a base (uma vez), depois dica para se tornar
-            // independente da base (shown_low_oxygen - antes uma flag morta, nunca
-            // disparada; agora tem um gatilho proprio distinto do de shown_return_to_base).
-            if (!g_onboarding.shown_return_to_base) {
-                show_tip("{base}", "<Voltar à base para respirar|Segure e escolha Voltar à base>", g_onboarding.shown_return_to_base);
-            } else if (!g_onboarding.shown_low_oxygen) {
-                show_tip("{construir}", "Um Gerador de oxigênio te deixa ir longe", g_onboarding.shown_low_oxygen);
-            }
-        } else if (g_water_res < 15.0f && g_water_res > 0.0f) {
-            ui::avisar("Pouca água. Construa um Extrator de água.", ui::TipoAviso::Aviso);
-            // Onboarding: dica para agua baixa
-            if (!g_onboarding.shown_low_water) {
-                show_tip("{usar}", "Quebre gelo para ter água", g_onboarding.shown_low_water);
-            }
-        }
+    // Ao volante, F conserta o casco.
+    if (g_suit_integrity <= 30.0f && !rover::driving()) {
+        ui::avisar("Traje danificado. <Aperte F para reparar.|Segure {roda} e escolha Reparar o traje.>", ui::TipoAviso::Aviso);
     }
+    warn_shortage(lack);
+}
 
-    // Camera follow sincronizado com interpolacao da fisica
+// false = morreu, e o quadro acaba ali.
+static bool update_survival(float dt) {
+    static Deprivation lack;
+    SESSION_STATE(lack);
+    wear_suit(dt);
+    burn_in_lava(dt);
+    if (!starve(lack, dt)) return false;
+    pulse_low_air(dt);
+    update_warnings(lack, dt);
+    return true;
+}
+
+// Camera follow sincronizado com interpolacao da fisica.
+static void follow_player(float dt) {
     float cam_speed = 6.0f;
     Vec2 render_pos = get_player_render_pos();
     g_cam_pos.x = approach(g_cam_pos.x, render_pos.x, cam_speed * dt * std::fabs(render_pos.x - g_cam_pos.x) + 0.5f * dt);
     g_cam_pos.y = approach(g_cam_pos.y, render_pos.y, cam_speed * dt * std::fabs(render_pos.y - g_cam_pos.y) + 0.5f * dt);
+}
 
-    // Mouse targeting + mining/placement raycast/actions + item pickup + particle
-    // simulation. Extracted verbatim to building_interaction.cpp's
-    // update_mining_and_placement() - see building_interaction.h for details. The five
-    // local [&]-capturing lambdas that used to live in this block (placeable_tile/
-    // blocks_raycast/ray_aabb_hit/ray_hits_tile/placeable_tile_for_place) are now named,
-    // explicit-parameter functions there instead - the highest-value mechanical change of
-    // this extraction stage, per the refactor plan.
+static void use_hands(bool enter_or_exit, float dt) {
     update_mining_and_placement(dt);
-
-    // === TRANSICAO EXTERIOR <-> INTERIOR (tecla V) ===
-    // Sistema generico: le a tabela kInteriors (interiors.h). Adicionar laboratorio/dormitorio/
-    // deposito/centro de pesquisa novo e' UMA linha lá - nao existe codigo por porta aqui.
-    // Depois de update_mining_and_placement de proposito: a alcova de porta e' feita de blocos
-    // is_base_structure (nao mineraveis), entao mirar nela nunca disputa com a mineracao.
     interiors_update(enter_or_exit);
     use_tools();        // depois da mira: aprimorar, refinar e fabricar olham o alvo deste quadro
+}
 
-    // F4: cicla o overlay de debug de distribuicao geologica no mapa completo (M). Ferramenta de
-    // desenvolvimento - ver g_geo_debug_mode em minimap.h.
-    if (f4_pressed) {
+// A ordem entre as chamadas de mundo e de jogador importa: criaturas e meteoros agem sobre o jogador
+// depois que ele andou e antes da sobrevivencia cobrar o quadro.
+void update_game(float dt) {
+    actions_update(input_screen(), dt);
+    menu_pad_news();
+    laser_trigger_frame();
+    rumble_update(dt);
+    if (g_state == GameState::Menu) {
+        update_menu_input(dt);
+        return;
+    }
+    if (!g_world) return;
+
+    update_player_notices(dt);                          // jogador
+    update_world_upkeep(dt);                            // mundo
+    ui::roda_atualizar(dt);
+    read_presses();
+    const FunctionKeys keys = read_function_keys();
+    if (update_screens(keys.f3, dt)) return;
+
+    animation_clock_advance(dt);
+    if (campaign::update(dt)) {          // cena: o jogador e a base param; o ceu, a chuva e o verde seguem
+        advance_day(dt);
+        weather_update(dt);
+        vegetation::update(dt);
+        return;
+    }
+    if (update_shortcuts(keys)) return;
+
+    update_world_systems(dt);                           // mundo
+    const PlayerMove move = move_player(dt);            // jogador
+    loose::update(*g_world, dt);                        // mundo
+    animate_player(move.body, dt);                      // jogador
+    update_world_actors(dt);                            // mundo
+    if (!update_survival(dt)) return;                   // jogador, daqui ao fim
+    follow_player(dt);
+    use_hands(move.enter_or_exit, dt);
+
+    // Depuracao: distribuicao geologica no mapa.
+    if (keys.f4) {
         g_geo_debug_mode = (g_geo_debug_mode + 1) % kGeoDebugModeCount;
     }
 }

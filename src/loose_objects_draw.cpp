@@ -4,6 +4,7 @@
 #include "raymath.h"
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 
 // Desenho por codigo dos objetos soltos. Para trocar por modelo, so' este arquivo muda.
@@ -93,10 +94,7 @@ void draw_debris(const physics::Pose& at, const Object& o) {
     draw_box(at, {0, 0.1f*h.y, 0.72f*h.z}, {0.9f*h.x, 0.8f*h.y, 0.06f*h.z}, {0.30f, 0.30f, 0.32f});
 }
 
-}  // namespace
-
-void draw(gfx::Pass pass) {
-    if (pass == gfx::Pass::Transparent || objects().empty()) return;
+void draw_all() {
     rlSetTexture(rlGetTextureIdDefault());
     rlBegin(RL_QUADS);
     for (const Object& o : objects()) {
@@ -109,6 +107,33 @@ void draw(gfx::Pass pass) {
         }
     }
     rlEnd();
+}
+
+// Muda quando um objeto nasce, some, rola ou gira. Quase sempre todos dormem, e a sombra gravada continua valendo.
+uint64_t arrangement() {
+    uint64_t sum = 0xCBF29CE484222325ull;
+    for (const Object& o : objects()) {
+        const physics::Pose at = physics::render_pose(o.body);
+        const float values[] = {at.position.x, at.position.y, at.position.z, at.rotation.x, at.rotation.y, at.rotation.z, at.rotation.w,
+                                o.half.x, o.half.y, o.half.z};
+        for (const float value : values) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            sum = (sum ^ bits)*0x100000001B3ull;
+        }
+        sum = (sum ^ (((uint64_t)o.look << 8) | (uint64_t)o.kind))*0x100000001B3ull;
+    }
+    return sum;
+}
+
+gfx::ShadowCache s_shadow;
+
+}  // namespace
+
+void draw(gfx::Pass pass) {
+    if (pass == gfx::Pass::Transparent || objects().empty()) return;
+    if (pass == gfx::Pass::Shadow) s_shadow.draw(arrangement(), draw_all);
+    else draw_all();
 }
 
 }  // namespace loose

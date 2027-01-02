@@ -52,6 +52,24 @@ TEST(resolucao, sobe_quando_sobra_e_so_depois_de_um_tempo) {
     CHECK_NEAR(scale.scale(1.0f), 1.0f, 0.001f);
 }
 
+// Orcamento de 14 ms depois de muitos quadros iguais: trabalho da placa, da thread que desenha e duracao do quadro.
+static float budget_after(float gpu_ms, float cpu_ms, float frame_ms) {
+    gfx::GpuShare share;
+    for (int i = 0; i < 500; ++i) share.add(gpu_ms, cpu_ms, frame_ms, 14.0f);
+    return share.budget(14.0f);
+}
+
+TEST(resolucao, orcamento_encolhe_quando_a_placa_para_entre_os_quadros) {
+    CHECK_NEAR(budget_after(14.0f, 5.0f, 16.7f), 14.0f, 0.05f);      // placa cheia, quadro em dia
+    CHECK_NEAR(budget_after(14.0f, 8.0f, 24.0f), 9.7f, 0.1f);        // 58% do quadro: cabem 9,7 ms em 16,7
+    CHECK_NEAR(budget_after(6.0f, 8.0f, 33.3f), 14.0f*gfx::GpuShare::kLeast/gfx::GpuShare::kExpected, 0.1f);
+}
+
+TEST(resolucao, orcamento_nao_encolhe_por_culpa_do_processador_nem_do_monitor) {
+    CHECK_NEAR(budget_after(9.0f, 24.0f, 25.0f), 14.0f, 0.05f);      // a thread que desenha nao para: o atraso e' dela
+    CHECK_NEAR(budget_after(6.0f, 4.0f, 16.7f), 14.0f, 0.05f);       // em dia, esperando o monitor
+}
+
 TEST(resolucao, quadro_estourado_sozinho_nao_conta) {
     DynamicScale scale;
     for (int i = 0; i < 3000; ++i) scale.add(i % 5 == 0 ? 60.0f : 8.0f, 14.0f, 1.0f);

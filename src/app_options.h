@@ -12,8 +12,9 @@
 //   --load <save>         abre este save, sem nunca gravar nele
 //   --size <LxA>          tamanho da janela/captura (padrao 1280x720)
 //   --verify <all|a,b>    gera as capturas das cenas e sai
-//   --out <pasta>         onde o modo de verificacao grava as imagens e o report.json
-//   --scale <60..100>     resolucao da cena nas capturas, em % da janela (padrao 100)
+//   --bench <all|a,b>     mede as cenas como em jogo: relogio real, camera em movimento, resolucao dinamica
+//   --out <pasta>         onde gravar as imagens e o report.json, ou o bench.json
+//   --scale <60..100>     resolucao da cena, em % da janela (padrao: 100 nas capturas, a do jogo no --bench)
 //   --no-hud              capturas de mundo sem a interface por cima
 //   --list                lista as cenas e sai
 //   --help                mostra este resumo e sai
@@ -27,8 +28,9 @@ struct AppOptions {
     bool has_seed = false;
     int width = 1280;
     int height = 720;
-    int scale_percent = 100;
+    int scale_percent = 0;             // 0 = nao pedida
     bool verify = false;
+    bool bench = false;
     bool no_hud = false;
     bool list = false;
     bool help = false;

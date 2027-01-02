@@ -66,8 +66,12 @@ private:
     Model m_models[kPlantCount]{};
     Program m_solid, m_cutout, m_shadow, m_shadow_cutout;
     unsigned m_texture = 0;
-    std::array<List, 1 + gfx::kCascades> m_lists{};     // a câmera e cada cascata de sombra
-    int m_cascade = 0;
+    // O que passa de um quadro para o outro é de cada vista: com a tela dividida, uma destas por jogador.
+    struct View {
+        std::array<List, 1 + gfx::kCascades> lists{};   // a câmera e cada cascata de sombra
+        int cascade = 0;
+    };
+    View m_view;
     uint64_t m_revision = 1;                    // muda com os blocos
     size_t m_model_bytes = 0;
     std::vector<PlantSpot> m_buckets[kPlantCount][kLods];
